@@ -210,6 +210,7 @@ var DemoApi = {
       createdAt: rec.createdAt || Date.now(),
       blob: rec.blob,
       text: typeof rec.text === 'string' ? rec.text : undefined,
+      ocrError: rec.ocrError || undefined,
       metadata: rec.metadata || {}
     };
     return this._openFileDb().then(function (db) {
@@ -314,6 +315,7 @@ var DemoApi = {
       size_bytes: raw.size
     };
     var rec = this._createFileRecord(raw.id, blob, meta, true);
+    if (rec && raw.ocrError) rec.ocrError = String(raw.ocrError);
     if (rec && typeof raw.text === 'string' && !rec.text) {
       rec.text = raw.text;
       rec.error = null;
@@ -904,7 +906,7 @@ var DemoApi = {
     var uploadedAgain = await this._uploadRecoveredBlob(recovered, block, meta);
     return { source: { type: 'file', file_id: uploadedAgain.fileId }, changed: true };
   },
-  prepareAttachmentsForTarget: async function (body, targetUrl, metadata) {
+  prepareAttachmentsForTarget: async function (body, targetUrl, metadata, officialKey) {
     metadata = metadata || {};
     var official = this._isOfficialTargetUrl(targetUrl);
     var multimodal = !!DCP.config.get('demoMultimodal');
@@ -945,8 +947,15 @@ var DemoApi = {
             if (JSON.stringify(block.source || {}) !== JSON.stringify({ type: 'file', file_id: norm.file_id })) changed = true;
             return Object.assign({}, block, { source: { type: 'file', file_id: norm.file_id } });
           }
-          return self.loadFileRecord(norm.file_id).then(function (rec) {
+          return self.loadFileRecord(norm.file_id).then(async function (rec) {
             if (!rec) throw self._attachmentError(meta.name || norm.file_id);
+            var doc = DCP.modules && DCP.modules.officialDocument;
+            if (doc && typeof doc.isPdf === 'function' && doc.isPdf(rec) && typeof rec.text !== 'string') {
+              if (!officialKey) throw new Error(DCP.t('PDF 解析需要官方 DeepSeek API Key'));
+              // 第三方端点不认 DeepSeek file_id：调用官方 OCR，把逐页文本内联。
+              // 官方端点走上面的 file_id 透传分支，不会重复解析或重复计费
+              await doc.ensureText(rec, officialKey);
+            }
             if (typeof rec.text === 'string') {
               changed = true;
               return { type: 'text', text: '【附件：' + (rec.name || meta.name || norm.file_id) + '】\n' + rec.text + (rec.truncated ? '\n（正文过长，已截断）' : '') };
@@ -964,10 +973,18 @@ var DemoApi = {
     var nextMessages = await Promise.all(messages);
     return { body: Object.assign({}, body, { messages: nextMessages }), changed: changed };
   },
-  _prepareOfficialRequestBody: async function (body, originalText) {
+  _officialKeyFromRequest: function (req) {
+    try {
+      var headers = new Headers(req.headers);
+      var key = headers.get('x-api-key') || '';
+      if (!key) key = (headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
+      return key;
+    } catch (e) { return ''; }
+  },
+  _prepareOfficialRequestBody: async function (body, originalText, officialKey) {
     var target = this.fullUrl() || (this.DEFAULT_BASE.replace(/\/+$/, '') + '/messages');
     var reconstructed = await this._reconstructBodyAttachments(body);
-    var prepared = await this.prepareAttachmentsForTarget(reconstructed.body, target, reconstructed.metadata);
+    var prepared = await this.prepareAttachmentsForTarget(reconstructed.body, target, reconstructed.metadata, officialKey);
     var changed = reconstructed.changed || prepared.changed;
     return {
       body: prepared.body,
@@ -1028,7 +1045,7 @@ var DemoApi = {
         try { body = JSON.parse(text); }
         catch (e) { return self._nativeFetch(orig, fetchSelf, req, true, false); }
         if (!self._isOfficialMessageBody(body)) return self._nativeFetch(orig, fetchSelf, req, true, false);
-        return self._prepareOfficialRequestBody(body, text).then(function (prepared) {
+        return self._prepareOfficialRequestBody(body, text, self._officialKeyFromRequest(req)).then(function (prepared) {
           return self._rewriteAndFetch(orig, fetchSelf, req, prepared.text, prepared.body, prepared.changed);
         });
       }, function () {

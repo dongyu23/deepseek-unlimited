@@ -1,0 +1,13 @@
+{
+  "undeclared": [],
+  "stale_rows": [
+    {
+      "id": "A-008",
+      "stated": "将失败缓存在文件记录中；重新发送不会重复调用付费 OCR，用户移除/重新添加 PDF 以重试",
+      "actual": "src/modules/officialdocument.js:129,155 会拒绝在 rec.ocrError 上重试，但仅在内存中的记录对象上：src/modules/demoapi.js:198-210 中的 _persistFileRecord 快照仅序列化 {id,name,type,size,weightBytes,storedBytes,lastUsed,createdAt,blob,text,metadata} 并丢弃 ocrError（和 error），因此 _rehydrateFileRecord (:303-322) 在重新加载后会返回一个没有 ocrError 也没有 text 的记录 —— 每次页面重新加载后的第一次重新发送会再次调用付费 OCR，然后重新失败。所述缓存仅在单次会话内有效；声明中无限定的“重新发送不会重复调用付费 OCR”仅在重新加载之前成立。",
+      "severity": "moderate — the failure cache is session-scoped, not record-scoped as stated"
+    }
+  ],
+  "semantic_undeclared": 0,
+  "verdict": "gaps"
+}

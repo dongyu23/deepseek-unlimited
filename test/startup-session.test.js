@@ -400,3 +400,14 @@ test('SessionSync consumes canonical session events, tears down listeners, and h
   const source = fs.readFileSync(path.join(ROOT, 'src/modules/sessionsync.js'), 'utf8');
   assert.doesNotMatch(source, /location\.reload\s*\(/);
 });
+
+test('bootstrap singleton guard makes duplicate userscript injection idempotent', function () {
+  const env = makeContext();
+  const first = env.window.DCP || env.DCP;
+  // 再注入一次完整 bootstrap + footer；第二个实例必须直接退出
+  const secondSource = bootstrapSource + '\nglobalThis.__DCP2 = DCP;\n})();';
+  vm.runInContext(secondSource, env.context, { filename: 'src/bootstrap.js#second' });
+  assert.equal(env.window.__DCP_SINGLETON__, true);
+  assert.equal(env.context.__DCP2, undefined);
+  assert.equal(env.DCP, first);
+});

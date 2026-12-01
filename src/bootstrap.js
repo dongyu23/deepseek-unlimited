@@ -4,6 +4,12 @@
 (function () {
 'use strict';
 
+// 油猴/浏览器扩展偶尔会重复注入同一份脚本。每个实例都会绑定 paste、
+// patch fetch、注册会话事件，重复注入会把一次长文本粘贴转换成两份附件。
+// 用页面级单例守卫兜住；跨隔离世界时再由 paste 的 defaultPrevented 兜底
+if (typeof window !== 'undefined' && window.__DCP_SINGLETON__) return;
+if (typeof window !== 'undefined') window.__DCP_SINGLETON__ = true;
+
 /* ---------- 基础安全工具 ---------- */
 function dict() { return Object.create(null); }
 function own(obj, key) { return !!obj && Object.prototype.hasOwnProperty.call(obj, key); }

@@ -2,7 +2,7 @@
 // @name         DeepSeek Unlimited
 // @name:zh-CN   DeepSeek 不限流
 // @namespace    https://github.com/dongyu23/deepseek-unlimited
-// @version      1.0.32
+// @version      1.0.33
 // @description  Use your own API key in DeepSeek's official chat-demo page: any Anthropic-compatible model, no daily quota, no 7-day conversation expiry, no 40k-character input cap.
 // @description:zh-CN 在 DeepSeek 官方的 chat-demo 页面里用你自己的 API Key：任意 Anthropic 兼容模型，没有每日额度上限、没有 7 天不活跃断连、没有单次 4 万字输入限制。搜索/起名/思考/图片/上下文占用环全部保留官网体验。
 // @match        https://cdn.deepseek.com/chat-demo*
@@ -24,6 +24,12 @@
  * ============================================================ */
 (function () {
 'use strict';
+
+// 油猴/浏览器扩展偶尔会重复注入同一份脚本。每个实例都会绑定 paste、
+// patch fetch、注册会话事件，重复注入会把一次长文本粘贴转换成两份附件。
+// 用页面级单例守卫兜住；跨隔离世界时再由 paste 的 defaultPrevented 兜底
+if (typeof window !== 'undefined' && window.__DCP_SINGLETON__) return;
+if (typeof window !== 'undefined') window.__DCP_SINGLETON__ = true;
 
 /* ---------- 基础安全工具 ---------- */
 function dict() { return Object.create(null); }
@@ -289,7 +295,7 @@ function pageWindow() {
 
 /* ---------- 全局命名空间 + 极简事件总线 ---------- */
 var DCP = {
-  version: '1.0.32',
+  version: '1.0.33',
   runtime: HAS_GM ? 'tampermonkey' : 'inject',
   pageWindow: pageWindow,
   bridge: Bridge,
@@ -1726,6 +1732,18 @@ var I18N = {
     '正在加载预览…': 'Loading preview…',
     '该文件类型暂不支持内嵌预览，请下载后查看。': 'This file type cannot be previewed inline. Please download it to view.',
     '文件过大，仅显示前 200KB。': 'File is too large; showing the first 200KB.',
+    'PDF 原始文件不可用': 'Original PDF file is unavailable',
+    'PDF 原始文件不可用，请移除后重新添加': 'Original PDF file is unavailable; remove and add it again',
+    'PDF 解析需要官方 DeepSeek API Key': 'PDF parsing requires an official DeepSeek API key',
+    'PDF 解析结果为空': 'PDF parsing returned no text',
+    'PDF 解析失败：{message}': 'PDF parsing failed: {message}',
+    'PDF 解析结果超过 8 MiB': 'Parsed PDF text exceeds 8 MiB',
+    'PDF 文件超过 100 MiB': 'PDF file exceeds 100 MiB',
+    'PDF 解析超时': 'PDF parsing timed out',
+    '第 {n} 页': 'Page {n}',
+    '（本页未识别到文字）': '(No text recognized on this page)',
+    '【PDF 文档：{name}，共 {n} 页】': '[PDF document: {name}, {n} pages]',
+    '（部分页面输出达到上限，文本可能不完整）': '(Some pages reached the output limit; text may be incomplete)',
     '正在思考（用时 {n} 秒）': 'Thinking ({n}s)',
     '已停止（用时 {n} 秒）': 'Stopped after {n}s',
     '-- tok/s': '-- tok/s',
@@ -2320,6 +2338,7 @@ var DemoApi = {
       createdAt: rec.createdAt || Date.now(),
       blob: rec.blob,
       text: typeof rec.text === 'string' ? rec.text : undefined,
+      ocrError: rec.ocrError || undefined,
       metadata: rec.metadata || {}
     };
     return this._openFileDb().then(function (db) {
@@ -2424,6 +2443,7 @@ var DemoApi = {
       size_bytes: raw.size
     };
     var rec = this._createFileRecord(raw.id, blob, meta, true);
+    if (rec && raw.ocrError) rec.ocrError = String(raw.ocrError);
     if (rec && typeof raw.text === 'string' && !rec.text) {
       rec.text = raw.text;
       rec.error = null;
@@ -3014,7 +3034,7 @@ var DemoApi = {
     var uploadedAgain = await this._uploadRecoveredBlob(recovered, block, meta);
     return { source: { type: 'file', file_id: uploadedAgain.fileId }, changed: true };
   },
-  prepareAttachmentsForTarget: async function (body, targetUrl, metadata) {
+  prepareAttachmentsForTarget: async function (body, targetUrl, metadata, officialKey) {
     metadata = metadata || {};
     var official = this._isOfficialTargetUrl(targetUrl);
     var multimodal = !!DCP.config.get('demoMultimodal');
@@ -3055,8 +3075,15 @@ var DemoApi = {
             if (JSON.stringify(block.source || {}) !== JSON.stringify({ type: 'file', file_id: norm.file_id })) changed = true;
             return Object.assign({}, block, { source: { type: 'file', file_id: norm.file_id } });
           }
-          return self.loadFileRecord(norm.file_id).then(function (rec) {
+          return self.loadFileRecord(norm.file_id).then(async function (rec) {
             if (!rec) throw self._attachmentError(meta.name || norm.file_id);
+            var doc = DCP.modules && DCP.modules.officialDocument;
+            if (doc && typeof doc.isPdf === 'function' && doc.isPdf(rec) && typeof rec.text !== 'string') {
+              if (!officialKey) throw new Error(DCP.t('PDF 解析需要官方 DeepSeek API Key'));
+              // 第三方端点不认 DeepSeek file_id：调用官方 OCR，把逐页文本内联。
+              // 官方端点走上面的 file_id 透传分支，不会重复解析或重复计费
+              await doc.ensureText(rec, officialKey);
+            }
             if (typeof rec.text === 'string') {
               changed = true;
               return { type: 'text', text: '【附件：' + (rec.name || meta.name || norm.file_id) + '】\n' + rec.text + (rec.truncated ? '\n（正文过长，已截断）' : '') };
@@ -3074,10 +3101,18 @@ var DemoApi = {
     var nextMessages = await Promise.all(messages);
     return { body: Object.assign({}, body, { messages: nextMessages }), changed: changed };
   },
-  _prepareOfficialRequestBody: async function (body, originalText) {
+  _officialKeyFromRequest: function (req) {
+    try {
+      var headers = new Headers(req.headers);
+      var key = headers.get('x-api-key') || '';
+      if (!key) key = (headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
+      return key;
+    } catch (e) { return ''; }
+  },
+  _prepareOfficialRequestBody: async function (body, originalText, officialKey) {
     var target = this.fullUrl() || (this.DEFAULT_BASE.replace(/\/+$/, '') + '/messages');
     var reconstructed = await this._reconstructBodyAttachments(body);
-    var prepared = await this.prepareAttachmentsForTarget(reconstructed.body, target, reconstructed.metadata);
+    var prepared = await this.prepareAttachmentsForTarget(reconstructed.body, target, reconstructed.metadata, officialKey);
     var changed = reconstructed.changed || prepared.changed;
     return {
       body: prepared.body,
@@ -3138,7 +3173,7 @@ var DemoApi = {
         try { body = JSON.parse(text); }
         catch (e) { return self._nativeFetch(orig, fetchSelf, req, true, false); }
         if (!self._isOfficialMessageBody(body)) return self._nativeFetch(orig, fetchSelf, req, true, false);
-        return self._prepareOfficialRequestBody(body, text).then(function (prepared) {
+        return self._prepareOfficialRequestBody(body, text, self._officialKeyFromRequest(req)).then(function (prepared) {
           return self._rewriteAndFetch(orig, fetchSelf, req, prepared.text, prepared.body, prepared.changed);
         });
       }, function () {
@@ -3982,6 +4017,172 @@ var DemoApi = {
   }
 };
 DCP.modules.demoApi = DemoApi;
+
+/* ===== modules/officialdocument.js ===== */
+/* ============================================================
+ * modules/officialdocument：PDF 的官方解析适配
+ *
+ * 官方端点：官网已经把 PDF 以 rich_layout_recognition 上传到 Files API，
+ *           对话里继续引用 file_id，本模块不介入。
+ * 第三方端点：第三方不认 DeepSeek file_id，调用官方 OCR /v1/tools/ocr，
+ *           同样使用 rich_layout_recognition，把逐页文本内联进请求。
+ *
+ * 只复用官网已经选中的 File/Blob，不新增上传按钮或自定义文件卡片。
+ * ============================================================ */
+var OfficialDocument = {
+  OCR_URL: 'https://api.deepseek.com/v1/tools/ocr',
+  OCR_TIMEOUT_MS: 180000,
+  MAX_FILE_BYTES: 100 * 1024 * 1024,
+  MAX_TEXT_BYTES: 8 * 1024 * 1024,
+  PURPOSE: 'rich_layout_recognition',
+
+  isPdf: function (value) {
+    if (!value) return false;
+    if (typeof value === 'string') return /\.pdf$/i.test(value) || /^application\/pdf\b/i.test(value);
+    var name = value.name || value.filename || '';
+    var type = value.type || value.mime_type || value.mimeType || '';
+    return /\.pdf$/i.test(name) || /^application\/pdf\b/i.test(type);
+  },
+
+  asFile: function (blob, filename) {
+    if (!blob) return null;
+    if (typeof File !== 'undefined' && blob instanceof File) return blob;
+    if (typeof File === 'function') {
+      try { return new File([blob], filename || 'document.pdf', { type: blob.type || 'application/pdf' }); }
+      catch (e) {}
+    }
+    return blob;
+  },
+
+  errorText: function (body, fallback) {
+    if (!body) return fallback;
+    if (typeof body === 'string') return body.slice(0, 300);
+    if (body.error && body.error.message) return String(body.error.message).slice(0, 300);
+    if (body.message) return String(body.message).slice(0, 300);
+    return fallback;
+  },
+
+  formatResult: function (result, filename) {
+    if (!result || !Array.isArray(result.pages) || !result.pages.length) {
+      throw new Error(DCP.t('PDF 解析结果为空'));
+    }
+    var parts = [];
+    var truncated = false;
+    result.pages.forEach(function (page, index) {
+      var text = String(page && page.text || '').trim();
+      var pageNo = (page && page.index != null ? page.index : index) + 1;
+      // 空页也保留占位，避免头部写“共 N 页”但正文实际少几页
+      parts.push('--- ' + DCP.t('第 {n} 页', { n: pageNo }) + ' ---\n' + (text || DCP.t('（本页未识别到文字）')));
+      if (page && page.finish_reason === 'length') truncated = true;
+    });
+    if (!parts.length) throw new Error(DCP.t('PDF 解析结果为空'));
+    var text = DCP.t('【PDF 文档：{name}，共 {n} 页】', { name: filename || 'document.pdf', n: result.page_count || result.pages.length }) +
+      '\n\n' + parts.join('\n\n');
+    if (truncated) text += '\n\n' + DCP.t('（部分页面输出达到上限，文本可能不完整）');
+    return { text: text, truncated: truncated };
+  },
+
+  parsePdf: function (blob, apiKey, options) {
+    options = options || {};
+    var self = this;
+    if (!blob) return Promise.reject(new Error(DCP.t('PDF 原始文件不可用')));
+    if (!apiKey) return Promise.reject(new Error(DCP.t('PDF 解析需要官方 DeepSeek API Key')));
+    if (Number(blob.size) > self.MAX_FILE_BYTES) {
+      return Promise.reject(new Error(DCP.t('PDF 文件超过 100 MiB')));
+    }
+    var file = self.asFile(blob, options.filename);
+    var form = new FormData();
+    // 官方要求 purpose 必须排在 file 之前
+    form.append('purpose', self.PURPOSE);
+    form.append('file', file, options.filename || file.name || 'document.pdf');
+    var fetchImpl = options.fetchImpl || (DCP.modules.demoApi && DCP.modules.demoApi._origFetch) || window.fetch;
+    if (typeof fetchImpl !== 'function') return Promise.reject(new Error('fetch unavailable'));
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, options.timeoutMs || self.OCR_TIMEOUT_MS) : null;
+    var operation = Promise.resolve().then(function () {
+      return fetchImpl(self.OCR_URL, {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + apiKey },
+        body: form,
+        signal: controller ? controller.signal : undefined
+      });
+    }).then(function (resp) {
+      return resp.text().then(function (raw) {
+        var body = null;
+        try { body = JSON.parse(raw); } catch (e) {}
+        if (!resp.ok) {
+          throw new Error(DCP.t('PDF 解析失败：{message}', { message: self.errorText(body, 'HTTP ' + resp.status) }));
+        }
+        if (!body || body.error) {
+          throw new Error(DCP.t('PDF 解析失败：{message}', { message: self.errorText(body, 'empty response') }));
+        }
+        return body;
+      });
+    }).then(function (result) {
+      var formatted = self.formatResult(result, options.filename || file.name);
+      if (typeof Blob !== 'undefined' && new Blob([formatted.text]).size > self.MAX_TEXT_BYTES) {
+        throw new Error(DCP.t('PDF 解析结果超过 8 MiB'));
+      }
+      return {
+        id: result.id || '',
+        purpose: result.purpose || self.PURPOSE,
+        pageCount: result.page_count || result.pages.length,
+        text: formatted.text,
+        truncated: formatted.truncated,
+        usage: result.usage || null
+      };
+    });
+    return operation.finally(function () {
+      if (timer) clearTimeout(timer);
+    }).catch(function (error) {
+      if (controller && controller.signal.aborted) throw new Error(DCP.t('PDF 解析超时'));
+      throw error;
+    });
+  },
+
+  ensureText: function (rec, apiKey, options) {
+    options = options || {};
+    if (!rec) return Promise.reject(new Error(DCP.t('PDF 原始文件不可用')));
+    if (typeof rec.text === 'string' && rec.text) return Promise.resolve(rec);
+    if (rec._pdfParsePromise) return rec._pdfParsePromise;
+    // 同一附件解析失败后不在每次发送时反复调用付费 OCR；移除并重新添加附件
+    // 会创建新 record，从而可以显式重试
+    if (rec.ocrError && !options.retry) return Promise.reject(new Error(rec.ocrError));
+    var self = this;
+    var api = DCP.modules && DCP.modules.demoApi;
+    var blob = rec.file || rec.blob || null;
+    if (!blob && rec.dataUrl && api && typeof api._dataUrlToBlob === 'function') {
+      try { blob = api._dataUrlToBlob(rec.dataUrl); } catch (e) {}
+    }
+    if (!blob) return Promise.reject(new Error(DCP.t('PDF 原始文件不可用，请移除后重新添加')));
+    rec._pdfParsePromise = self.parsePdf(blob, apiKey, {
+      filename: rec.name || options.filename,
+      fetchImpl: options.fetchImpl,
+      timeoutMs: options.timeoutMs
+    }).then(function (parsed) {
+      rec.text = parsed.text;
+      rec.truncated = parsed.truncated;
+      rec.error = null;
+      rec.ocrError = null;
+      rec.parsedBy = 'deepseek-ocr';
+      rec.ocrPurpose = parsed.purpose;
+      rec.ocrPageCount = parsed.pageCount;
+      rec.ocrUsage = parsed.usage;
+      rec.weightBytes = Math.min(new Blob([rec.text]).size, self.MAX_TEXT_BYTES);
+      if (api && typeof api._persistFileRecord === 'function') api._persistFileRecord(rec);
+      return rec;
+    }, function (error) {
+      rec.error = 'pdf_parse_failed';
+      rec.ocrError = String(error && error.message || error);
+      if (api && typeof api._persistFileRecord === 'function') api._persistFileRecord(rec);
+      throw error;
+    }).finally(function () {
+      rec._pdfParsePromise = null;
+    });
+    return rec._pdfParsePromise;
+  }
+};
+DCP.modules.officialDocument = OfficialDocument;
 
 /* ===== modules/demobridge.js ===== */
 /* ============================================================
@@ -10777,6 +10978,8 @@ var DemoPasteTxt = {
 
   /* ---------- 粘贴判定 ---------- */
   onPaste: function (e) {
+    // 同一粘贴事件若已被另一个转换实例处理，不再生成第二份 .txt 附件
+    if (e.defaultPrevented) return;
     var cd = e.clipboardData;
     if (!cd) return;
     var items = cd.items;

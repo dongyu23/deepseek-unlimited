@@ -425,6 +425,8 @@ var DemoPasteTxt = {
 
   /* ---------- 粘贴判定 ---------- */
   onPaste: function (e) {
+    // 同一粘贴事件若已被另一个转换实例处理，不再生成第二份 .txt 附件
+    if (e.defaultPrevented) return;
     var cd = e.clipboardData;
     if (!cd) return;
     var items = cd.items;

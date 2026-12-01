@@ -13,6 +13,7 @@ const ORDER = [
   'core/config.js', 'core/selectors.js', 'core/utils.js', 'core/ui.js', 'core/i18n.js',
   'modules/toolbar.js',
   'modules/demoapi.js',
+  'modules/officialdocument.js',
   'modules/demobridge.js',
   'modules/ctxring.js',
   'modules/tpsmeter.js',
