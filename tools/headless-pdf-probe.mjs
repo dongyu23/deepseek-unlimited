@@ -12,6 +12,7 @@ const MODE = process.argv[2] || 'all';
 const CHROME = process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const PAGE = 'https://cdn.deepseek.com/chat-demo/';
 const LONG_TEXT = '粘贴复用探针。'.repeat(400); // > 2000 字符，触发 .txt 转换
+const REAL_PASTE = process.env.REPRO_SYNTHETIC_PASTE !== '1';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dcp-pdf-probe-'));
 const keyFile = path.join(tmp, 'key.pem');
@@ -149,24 +150,49 @@ async function runOne(kind) {
     return true;
   })()`, returnByValue: true });
   const userJs = fs.readFileSync(USER_JS, 'utf8').replace('var DCP = {', 'var DCP = window.DCP = {');
+  const legacyJs = userJs
+    .replace(/if \(typeof window !== 'undefined' && window\.__DCP_SINGLETON__\) return;/, '')
+    .replace(/if \(typeof window !== 'undefined'\) window\.__DCP_SINGLETON__ = true;/, '')
+    .replace('if (e.defaultPrevented) return;', '')
+    .replace('e.stopImmediatePropagation();', '');
+  if (process.env.REPRO_LEGACY_DOUBLE_INJECT === '1' && process.env.REPRO_LEGACY_FIRST === '1') {
+    await c.send('Page.addScriptToEvaluateOnNewDocument', { source: legacyJs });
+  }
   await c.send('Page.addScriptToEvaluateOnNewDocument', { source: userJs });
   if (process.env.REPRO_DOUBLE_INJECT === '1') await c.send('Page.addScriptToEvaluateOnNewDocument', { source: userJs });
+  if (process.env.REPRO_LEGACY_DOUBLE_INJECT === '1' && process.env.REPRO_LEGACY_FIRST !== '1') {
+    await c.send('Page.addScriptToEvaluateOnNewDocument', { source: legacyJs });
+  }
   await c.send('Page.navigate', { url: PAGE });
   await sleep(3500);
   await c.send('Runtime.evaluate', { expression: `DCP.config.set('demoKey','test-key'); true`, returnByValue: true });
 
   let action = null;
   if (kind === 'paste') {
-    action = await c.send('Runtime.evaluate', { expression: `(() => {
-      const ta = document.querySelector('textarea:not([aria-label="编辑消息"]):not([aria-label="Edit message"])');
-      if (!ta) return { ok: false, reason: 'textarea missing' };
-      ta.focus();
-      const dt = new DataTransfer();
-      dt.setData('text/plain', ${JSON.stringify(LONG_TEXT)});
-      const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
-      ta.dispatchEvent(ev);
-      return { ok: true, defaultPrevented: ev.defaultPrevented, textLength: ${LONG_TEXT.length} };
-    })()`, returnByValue: true });
+    if (REAL_PASTE) {
+      await c.send('Browser.grantPermissions', { origin: 'https://cdn.deepseek.com', permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
+      await c.send('Page.bringToFront');
+      action = await c.send('Runtime.evaluate', { expression: `(async () => {
+        const ta = document.querySelector('textarea:not([aria-label="编辑消息"]):not([aria-label="Edit message"])');
+        if (!ta) return { ok: false, reason: 'textarea missing' };
+        await navigator.clipboard.writeText(${JSON.stringify(LONG_TEXT)});
+        ta.focus();
+        return JSON.stringify({ ok: true, realPaste: true, textLength: ${LONG_TEXT.length} });
+      })()`, awaitPromise: true, returnByValue: true });
+      await c.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'v', code: 'KeyV', modifiers: 4, windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86, commands: ['paste'] });
+      await c.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'v', code: 'KeyV', modifiers: 4, windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86 });
+    } else {
+      action = await c.send('Runtime.evaluate', { expression: `(() => {
+        const ta = document.querySelector('textarea:not([aria-label="编辑消息"]):not([aria-label="Edit message"])');
+        if (!ta) return { ok: false, reason: 'textarea missing' };
+        ta.focus();
+        const dt = new DataTransfer();
+        dt.setData('text/plain', ${JSON.stringify(LONG_TEXT)});
+        const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+        ta.dispatchEvent(ev);
+        return { ok: true, defaultPrevented: ev.defaultPrevented, textLength: ${LONG_TEXT.length} };
+      })()`, returnByValue: true });
+    }
     await sleep(1200);
   } else {
     action = await c.send('Runtime.evaluate', { expression: `(() => {
@@ -206,7 +232,7 @@ async function runOne(kind) {
   fs.writeFileSync(shotPath, Buffer.from(shot.data, 'base64'));
   c.close();
   chrome.kill('SIGKILL');
-  return { kind, action: action.result.value, state: state.result.value, files: captured.files.slice(), ocr: captured.ocr.slice(), messages: captured.messages.slice(), screenshot: shotPath };
+  return { kind, action: action.result.value, actionRaw: action.result, state: state.result.value, files: captured.files.slice().map(function (x) { return Object.assign({}, x, { textOccurrences: x.postData ? x.postData.split(LONG_TEXT).length - 1 : 0 }); }), ocr: captured.ocr.slice(), messages: captured.messages.slice(), screenshot: shotPath };
 }
 
 const kinds = MODE === 'all' ? ['paste', 'pdf'] : [MODE];

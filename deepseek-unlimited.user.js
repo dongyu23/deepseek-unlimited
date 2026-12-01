@@ -2,7 +2,7 @@
 // @name         DeepSeek Unlimited
 // @name:zh-CN   DeepSeek 不限流
 // @namespace    https://github.com/dongyu23/deepseek-unlimited
-// @version      1.0.34
+// @version      1.0.35
 // @description  Use your own API key in DeepSeek's official chat-demo page: any Anthropic-compatible model, no daily quota, no 7-day conversation expiry, no 40k-character input cap.
 // @description:zh-CN 在 DeepSeek 官方的 chat-demo 页面里用你自己的 API Key：任意 Anthropic 兼容模型，没有每日额度上限、没有 7 天不活跃断连、没有单次 4 万字输入限制。搜索/起名/思考/图片/上下文占用环全部保留官网体验。
 // @match        https://cdn.deepseek.com/chat-demo*
@@ -295,7 +295,7 @@ function pageWindow() {
 
 /* ---------- 全局命名空间 + 极简事件总线 ---------- */
 var DCP = {
-  version: '1.0.34',
+  version: '1.0.35',
   runtime: HAS_GM ? 'tampermonkey' : 'inject',
   pageWindow: pageWindow,
   bridge: Bridge,
@@ -11001,6 +11001,9 @@ var DemoPasteTxt = {
     if (text.length <= this.LIMIT) return;
 
     e.preventDefault();
+    // 同元素上可能还有旧版/另一份脚本的 paste 监听器。只 preventDefault
+    // 仍会让旧监听器继续执行并再生成一份 .txt；这里同时截断后续监听。
+    e.stopImmediatePropagation();
     this.cancelActive();
     this._rec = null;
     var s0 = ta.selectionStart;

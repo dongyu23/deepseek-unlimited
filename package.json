@@ -1,6 +1,6 @@
 {
   "name": "deepseek-unlimited",
-  "version": "1.0.34",
+  "version": "1.0.35",
   "private": true,
   "description": "Use any Anthropic-compatible model in DeepSeek's official chat-demo page.",
   "license": "MIT",

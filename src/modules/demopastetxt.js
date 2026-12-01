@@ -449,6 +449,9 @@ var DemoPasteTxt = {
     if (text.length <= this.LIMIT) return;
 
     e.preventDefault();
+    // 同元素上可能还有旧版/另一份脚本的 paste 监听器。只 preventDefault
+    // 仍会让旧监听器继续执行并再生成一份 .txt；这里同时截断后续监听。
+    e.stopImmediatePropagation();
     this.cancelActive();
     this._rec = null;
     var s0 = ta.selectionStart;
