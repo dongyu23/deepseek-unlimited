@@ -37,13 +37,12 @@ var DemoBridge = {
   // 最多等这么久，超时后先照常请求，后续解析成功再补发 sessionId。
   SESSION_WAIT_MS: 1200,
   SESSION_REFRESH_TIMEOUT_MS: 2500,
-  // 主请求头、SSE idle、搜索接口正文都要有硬 deadline；超时必须取消底层
-  // reader/fetch，不能留下永远挂起的 Promise。
+  // 主请求头、搜索接口正文要有硬 deadline；超时必须取消底层 fetch。
+  // SSE 响应头到达后不再按“空闲”掐断：深度思考、工具调用和部分兼容端点
+  // 可能连续几分钟不吐字节，120s 仍会误杀正常长任务。网络真断开时 reader
+  // 会 reject；需要收口时用户可用页面停止按钮。
   MAIN_HEADERS_TIMEOUT_MS: 30000,
-  // 深度思考/工具调用前可能长时间没有 SSE 字节。45s 对研究类提问太短，
-  // 2026-12-01 无头复现：message_start 后 46s 才继续也会被误判为断流。
-  // 提高到 120s；真正挂死的请求仍由上层 fetch/用户停止收口
-  PUMP_IDLE_TIMEOUT_MS: 120000,
+  PUMP_IDLE_TIMEOUT_MS: 0,
   SEARCH_API_TIMEOUT_MS: 20000,
   FILE_WAIT_TIMEOUT_MS: 8000,
   PERSIST_RETRY_MS: 250,

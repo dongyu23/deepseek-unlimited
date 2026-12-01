@@ -2,7 +2,7 @@
 // @name         DeepSeek Unlimited
 // @name:zh-CN   DeepSeek 不限流
 // @namespace    https://github.com/dongyu23/deepseek-unlimited
-// @version      1.0.33
+// @version      1.0.34
 // @description  Use your own API key in DeepSeek's official chat-demo page: any Anthropic-compatible model, no daily quota, no 7-day conversation expiry, no 40k-character input cap.
 // @description:zh-CN 在 DeepSeek 官方的 chat-demo 页面里用你自己的 API Key：任意 Anthropic 兼容模型，没有每日额度上限、没有 7 天不活跃断连、没有单次 4 万字输入限制。搜索/起名/思考/图片/上下文占用环全部保留官网体验。
 // @match        https://cdn.deepseek.com/chat-demo*
@@ -295,7 +295,7 @@ function pageWindow() {
 
 /* ---------- 全局命名空间 + 极简事件总线 ---------- */
 var DCP = {
-  version: '1.0.33',
+  version: '1.0.34',
   runtime: HAS_GM ? 'tampermonkey' : 'inject',
   pageWindow: pageWindow,
   bridge: Bridge,
@@ -4224,13 +4224,12 @@ var DemoBridge = {
   // 最多等这么久，超时后先照常请求，后续解析成功再补发 sessionId。
   SESSION_WAIT_MS: 1200,
   SESSION_REFRESH_TIMEOUT_MS: 2500,
-  // 主请求头、SSE idle、搜索接口正文都要有硬 deadline；超时必须取消底层
-  // reader/fetch，不能留下永远挂起的 Promise。
+  // 主请求头、搜索接口正文要有硬 deadline；超时必须取消底层 fetch。
+  // SSE 响应头到达后不再按“空闲”掐断：深度思考、工具调用和部分兼容端点
+  // 可能连续几分钟不吐字节，120s 仍会误杀正常长任务。网络真断开时 reader
+  // 会 reject；需要收口时用户可用页面停止按钮。
   MAIN_HEADERS_TIMEOUT_MS: 30000,
-  // 深度思考/工具调用前可能长时间没有 SSE 字节。45s 对研究类提问太短，
-  // 2026-12-01 无头复现：message_start 后 46s 才继续也会被误判为断流。
-  // 提高到 120s；真正挂死的请求仍由上层 fetch/用户停止收口
-  PUMP_IDLE_TIMEOUT_MS: 120000,
+  PUMP_IDLE_TIMEOUT_MS: 0,
   SEARCH_API_TIMEOUT_MS: 20000,
   FILE_WAIT_TIMEOUT_MS: 8000,
   PERSIST_RETRY_MS: 250,

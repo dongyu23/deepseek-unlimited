@@ -992,6 +992,34 @@ test('pump idle deadline cancels a hanging reader', async function () {
   assert.equal(cancelled, true);
 });
 
+test('default pump waits through silent periods after response headers arrive', async function () {
+  const env = makeContext();
+  load(env.context, 'src/modules/demobridge.js');
+  const bridge = env.DCP.modules.demoBridge;
+  assert.equal(bridge.PUMP_IDLE_TIMEOUT_MS, 0);
+  let reads = 0;
+  const events = [];
+  const reader = {
+    read: function () {
+      reads++;
+      if (reads === 1) {
+        return new Promise(function (resolve) {
+          setTimeout(function () {
+            resolve({ done: false, value: encoder.encode(sse('message_start', { type: 'message_start', message: { model: 'fixture-model', usage: { input_tokens: 1, output_tokens: 0 } } })) });
+          }, 30);
+        });
+      }
+      return Promise.resolve({ done: false, value: encoder.encode(sse('message_stop', { type: 'message_stop' })) });
+    },
+    cancel: function () { return Promise.resolve(); },
+    releaseLock: function () {}
+  };
+  await bridge.pump({ getReader: function () { return reader; } }, function (event) { events.push(event); });
+  assert.equal(reads, 2);
+  assert.equal(events[0].type, 'message_start');
+  assert.equal(events[1].type, 'message_stop');
+});
+
 test('main header deadline aborts a hanging fetch and emits an error terminal event', async function () {
   let fetchSignal = null;
   const result = await runBridge(function (url, init) {
@@ -1688,7 +1716,7 @@ test('normalizeStopReason accepts Anthropic and OpenAI finish reason vocabularie
   assert.equal(bridge.normalizeStopReason('content_filter'), 'refusal');
   assert.equal(bridge.normalizeStopReason(null), null);
   assert.equal(bridge.normalizeStopReason('mystery'), null);
-  assert.equal(bridge.PUMP_IDLE_TIMEOUT_MS >= 120000, true, '研究类长思考至少给 120 秒');
+  assert.equal(bridge.PUMP_IDLE_TIMEOUT_MS, 0, 'SSE 响应头到达后不再因静默时长误杀长任务');
 });
 
 test('intermediate message_delta with null stop_reason does not abort the stream', async function () {

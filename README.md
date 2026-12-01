@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.0.33-4D6BFE" alt="version 1.0.33">
+  <img src="https://img.shields.io/badge/version-1.0.34-4D6BFE" alt="version 1.0.34">
   <img src="https://img.shields.io/badge/license-MIT-22c55e" alt="license MIT">
   <img src="https://img.shields.io/github/stars/dongyu23/deepseek-unlimited?style=flat&color=4D6BFE" alt="GitHub stars">
   <img src="https://img.shields.io/badge/Tampermonkey-4.x%2B-f59e0b" alt="Tampermonkey 4.x+">
@@ -36,6 +36,7 @@
 | **两种搜索计费** | `native` = DeepSeek 模型驱动搜索（含模型 token 费）；`searchapi` = 直调搜索 API，只按次付费、不经模型 |
 | **搜索参数全透传** | `count`(1~50，条数不影响费用) / `need_content`(带回网页正文) / `ori_question`(原始问题，改善意图理解)，以及 `site:` `lang:` `after:` `before:` 全套搜索语法 |
 | **会话自动起名** | 官方端点起名腿 / 自定义模型起名 / 关掉，三选一 |
+| **长任务流式传输** | 响应头到达后不再按 SSE 静默时长掐断；深度思考、工具调用或兼容端点连续几分钟无字节时会继续等待，网络错误与用户停止仍立即收口 |
 | **图片与文件** | 复用官方隐藏上传输入与 file_id；图片转 base64 内联。PDF 按官网流程以 `rich_layout_recognition` 上传；第三方模型调用 DeepSeek 官方 OCR 后内联逐页文本，编辑/刷新后重发从本地持久化字节恢复 |
 | **启动自愈** | fetch 补丁在 document-start 安装；刷新、切对话或模块初始化失败时会按官方 DOM/IndexedDB 信号自动恢复 |
 | **上下文占用环** | 输入框旁实时显示 占用/窗口 百分比，悬浮面板给构成占比与缓存命中率（总量与命中率取自接口 usage，是精确值） |
@@ -173,6 +174,7 @@ npm test          # Node 内置测试（无需安装依赖）
 npm run build     # 拼接 src → deepseek-unlimited.user.js（约 450KB）
 npm run probe:layout  # 无头 Chrome 打开官网 chat-demo 注入脚本，输出占用环/速率读数落位 JSON 与截图
 npm run probe:repro   # 本地 HTTPS 模拟端点 + 官网 UI 发送默认提问，复现/验证桥接中断
+REPRO_IDLE_MS=130000 REPRO_WAIT_MS=160000 npm run probe:repro -- idle-timeout  # 验证 130 秒静默后仍继续
 npm run probe:pdf     # 无头体检长文本粘贴与 PDF 上传/OCR/对话引用
 ```
 

@@ -279,10 +279,11 @@ async function main() {
     returnByValue: true
   });
 
-  // 等桥接终止事件（done/stopped/error）或 75s 硬上限
+  // 等桥接终止事件（done/stopped/error）；长静默复现可用 REPRO_WAIT_MS 延长
   const started = Date.now();
+  const waitMs = Math.max(75000, Number(process.env.REPRO_WAIT_MS || 0) || 0);
   let terminal = null;
-  while (Date.now() - started < 75000) {
+  while (Date.now() - started < waitMs) {
     const r = await c.send('Runtime.evaluate', {
       expression: `(() => {
         const DCP = window.DCP, R = window.__repro;
