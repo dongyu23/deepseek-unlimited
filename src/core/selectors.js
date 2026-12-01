@@ -12,6 +12,7 @@ var SELECTOR_CANDIDATES = {
     'textarea:not([aria-label="编辑消息"]):not([aria-label="Edit message"])'
   ],
   inputToolbar: [
+    '[class*="functionRow-"]',
     '.ec4f5d61',
     '[data-dcp-toolbar]',
     '[class*="inputToolbar-"]',

@@ -4,7 +4,7 @@
  * 数据来源：demobridge 在每轮工具结果追加后按当前 messages 估算，并在最终
  * 轮优先采用响应 usage 的精确值，经 'ctx:api' 事件广播。事件自带请求发起时
  * 固定的 sessionId/requestId；切会话后过期事件直接丢弃。本模块只负责把
- * 占用/窗口画成一个环，注入在输入工具条里、发送按钮一侧。配了第三方端点
+ * 占用/窗口画成一个环，注入在输入工具条里、语音按钮左侧。配了第三方端点
  * （桥接活动）时常驻显示（首次对话前显示 0%）；总开关关、或端点是官方/
  * 未配（桥接不跑、永远没有数据）时隐藏。
  * ============================================================ */
@@ -60,11 +60,11 @@ var CtxRing = {
       'stroke-width="2.5" stroke-linecap="round" stroke-dasharray="' + C.toFixed(2) + '" stroke-dashoffset="' + C.toFixed(2) + '" ' +
       'transform="rotate(-90 11 11)"></circle></svg>';
     btn.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); });
-    // 位置：发送按钮左侧（ZCode 式：环挨着发送区）。必须进到发送按钮所在的
-    // 右侧按钮组内部——官方左右两组都可能带 flex:1，插在 bar 直接子级会落到
-    // 整行正中（2026-12-01 实测）。锚点解析见 Toolbar.sendAnchor
-    var anchor = DCP.modules.toolbar && typeof DCP.modules.toolbar.sendAnchor === 'function'
-      ? DCP.modules.toolbar.sendAnchor(bar) : null;
+    // 位置：语音按钮左侧（用户指定）。必须进到右侧按钮组内部——官方左右两组
+    // 都可能带 flex:1，插在 bar 直接子级会落到整行正中（2026-12-01 无头实测）。
+    // 锚点解析见 Toolbar.voiceAnchor
+    var anchor = DCP.modules.toolbar && typeof DCP.modules.toolbar.voiceAnchor === 'function'
+      ? DCP.modules.toolbar.voiceAnchor(bar) : null;
     if (anchor && anchor.parent) anchor.parent.insertBefore(btn, anchor.ref);
     else bar.appendChild(btn);
     return btn;

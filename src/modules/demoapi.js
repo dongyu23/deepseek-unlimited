@@ -1674,7 +1674,7 @@ var DemoApi = {
       DCP.t('所用模型的上下文窗口（tokens）。可填 128000，也可写 128k / 1m。输入框旁的圆圈按 占用/窗口 显示百分比'), false, null, null),
       DCP.t('所用模型的上下文窗口（tokens）。可填 128000，也可写 128k / 1m。输入框旁的圆圈按 占用/窗口 显示百分比')));
     advBox.appendChild(mkSwitch('显示上下文占用环', 'showCtxRing',
-      DCP.t('在输入工具条发送按钮一侧显示上下文占用环；关闭后仍会继续统计，只是不显示')));
+      DCP.t('在输入工具条语音按钮左侧显示上下文占用环；关闭后仍会继续统计，只是不显示')));
     advBox.appendChild(mkSwitch('显示实时 TPS', 'showTps',
       DCP.t('在上下文占用环左侧显示实时输出速率（thinking + 正文 token/秒）；仅自定义模型桥接工作时生效')));
     advBox.appendChild(mkSwitch('跨标签同步会话', 'sessionSync',

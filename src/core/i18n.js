@@ -92,7 +92,7 @@ var I18N = {
     '上下文占用': 'Context usage',
     '上下文窗口': 'Context window',
     '显示上下文占用环': 'Show context usage ring',
-    '在输入工具条发送按钮一侧显示上下文占用环；关闭后仍会继续统计，只是不显示': 'Show the context usage ring beside the send button. When off, usage is still counted but hidden.',
+    '在输入工具条语音按钮左侧显示上下文占用环；关闭后仍会继续统计，只是不显示': 'Show the context usage ring to the left of the voice button. When off, usage is still counted but hidden.',
     '显示实时 TPS': 'Show live TPS',
     '在上下文占用环左侧显示实时输出速率（thinking + 正文 token/秒）；仅自定义模型桥接工作时生效': 'Show live output rate (thinking + text tokens per second) to the left of the context ring. Only active while the custom-model bridge is running.',
     '跨标签同步会话': 'Sync conversations across tabs',

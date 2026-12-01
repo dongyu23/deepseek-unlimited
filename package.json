@@ -1,6 +1,6 @@
 {
   "name": "deepseek-unlimited",
-  "version": "1.0.30",
+  "version": "1.0.32",
   "private": true,
   "description": "Use any Anthropic-compatible model in DeepSeek's official chat-demo page.",
   "license": "MIT",
@@ -10,6 +10,8 @@
   "scripts": {
     "test": "node --test --test-timeout=10000 test/*.test.js",
     "build": "node build.js",
-    "check": "npm test && npm run build"
+    "check": "npm test && npm run build",
+    "probe:layout": "node tools/headless-probe.mjs deepseek-unlimited.user.js /tmp/dcp-layout.png",
+    "probe:repro": "node tools/headless-repro.mjs normal"
   }
 }

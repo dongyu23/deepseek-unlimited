@@ -972,7 +972,7 @@ test('sendAnchor resolves to the send button wrapper inside the right-side butto
   assert.equal(toolbar.sendAnchor(new FakeElement('div', env.doc)), null);
 });
 
-test('ctxRing and tpsMeter land next to the send button, not in the middle of the toolbar', function () {
+test('ctxRing and tpsMeter land immediately left of the voice button, not in the middle of the toolbar', function () {
   const env = makeEnv();
   env.load('src/modules/toolbar.js');
   env.load('src/modules/ctxring.js');
@@ -993,15 +993,19 @@ test('ctxRing and tpsMeter land next to the send button, not in the middle of th
   };
   env.doc.getElementById = (id) => findById(env.doc.body, id);
 
+  const voice = env.DCP.modules.toolbar.voiceAnchor(t.bar);
+  assert.equal(voice.parent, t.right);
+  assert.equal(voice.ref, t.mic);
+
   const ring = env.DCP.modules.ctxRing.inject();
   assert.equal(ring.parentElement, t.right);
-  assert.equal(t.right.children.indexOf(ring) + 1, t.right.children.indexOf(t.sendWrap));
+  assert.equal(t.right.children.indexOf(ring) + 1, t.right.children.indexOf(t.mic));
 
   const meter = env.DCP.modules.tpsMeter.inject();
   assert.equal(meter.parentElement, t.right);
   assert.equal(t.right.children.indexOf(meter) + 1, t.right.children.indexOf(ring));
   assert.deepEqual(Array.from(t.right.children, (el) => (el === t.mic ? 'mic' : el === t.attach ? 'attach' : el === meter ? 'tps' : el === ring ? 'ring' : 'send')),
-    ['mic', 'attach', 'tps', 'ring', 'send']);
+    ['tps', 'ring', 'mic', 'attach', 'send']);
   assert.equal(t.bar.children.length, 3, 'bar 的直接子级不被插入自定义控件');
 });
 
@@ -1028,4 +1032,98 @@ test('ctxRing accepts exact usage by request epoch alone, not by SessionRuntime 
   current = false;
   env.DCP.emit('ctx:api', { used: 456, sessionId: 'request-sid', requestId: 'r1', estimated: false });
   assert.equal(env.DCP.modules.ctxRing._data.used, 123);
+});
+
+/* ---------- 官方 2026-12 结构：functionRow > [toggles(flex:1)] [right > … sendButton] ---------- */
+
+function officialToolbar(env) {
+  // 无头实测（cdn.deepseek.com/chat-demo，2026-12-01）：
+  //   .functionRow-ed6f47 > .toggles-ed6f47(flex:1, 两个 trigger 开关) + .right-ed6f47(两个 trigger + 发送按钮)
+  // 旧的 .ec4f5d61 已随官方重新构建消失，结构兜底按「最小容器」选中了 toggles 组
+  const row = new FakeElement('div', env.doc);
+  row.className = 'functionRow-ed6f47';
+  row.setAttribute('data-dcp-toolbar', '');      // 候选链里的稳定标记（fake matcher 不支持 [class*=…]）
+  const toggles = new FakeElement('div', env.doc);
+  toggles.className = 'toggles-ed6f47';
+  const t1 = new FakeElement('button', env.doc);
+  t1.className = 'trigger-_94788';
+  t1.textContent = '深度思考';
+  const t2 = new FakeElement('button', env.doc);
+  t2.className = 'trigger-_94788';
+  t2.textContent = '智能搜索';
+  toggles.appendChild(t1);
+  toggles.appendChild(t2);
+  const right = new FakeElement('div', env.doc);
+  right.className = 'right-ed6f47';
+  const mic = new FakeElement('button', env.doc);
+  mic.className = 'trigger-_94788';
+  const attach = new FakeElement('button', env.doc);
+  attach.className = 'trigger-_94788';
+  const send = new FakeElement('button', env.doc);
+  send.className = 'sendButton-ed6f47 disabled-ed6f47';
+  send.setAttribute('data-dcp-send', '');
+  [mic, attach, send].forEach((el) => right.appendChild(el));
+  row.appendChild(toggles);
+  row.appendChild(right);
+  env.doc.body.appendChild(row);
+  return { row, toggles, right, mic, attach, send };
+}
+
+test('toolbar.find prefers the row containing the send button over the smaller toggles group', function () {
+  const env = makeEnv();
+  env.load('src/modules/toolbar.js');
+  const toolbar = env.DCP.modules.toolbar;
+  // fake matcher 对 aria-label="Send" i 与 [class*=…] 都有偏差，用属性选择器标出发送按钮
+  env.DCP.SEL.sendButton = '[data-dcp-send]';
+  const t = officialToolbar(env);
+  const ta = new FakeElement('textarea', env.doc);
+  env.doc.body.appendChild(ta);        // find() 以 textarea 为锚，且不在工具条内
+  // 首选候选（data-dcp-toolbar）直接命中 functionRow
+  assert.equal(toolbar.find(), t.row);
+  assert.equal(toolbar.compare(t.toggles, t.row) > 0, true, '结构兜底排序：含发送按钮的行优先');
+  // 首选全部失效 → 结构兜底：两组都含开关标签，必须选含发送按钮的那一组
+  const realQsa = env.DCP.qsa;
+  env.DCP.qsa = (selector, root) => selector === 'inputToolbar' ? [] : realQsa(selector, root);
+  assert.equal(toolbar.find(), t.row);
+});
+
+test('sendAnchor walks up from the toggles group and still resolves inside the right group', function () {
+  const env = makeEnv();
+  env.load('src/modules/toolbar.js');
+  const toolbar = env.DCP.modules.toolbar;
+  env.DCP.SEL.sendButton = '[data-dcp-send]';
+  const t = officialToolbar(env);
+  const anchor = toolbar.sendAnchor(t.toggles);
+  assert.equal(anchor.parent, t.right);
+  assert.equal(anchor.ref, t.send);
+  // 向上以 body 为界：body 下的空容器找不到发送按钮就返回 null，不在 body 里乱找
+  const orphan = new FakeElement('div', env.doc);
+  env.doc.body.appendChild(orphan);
+  assert.equal(toolbar.sendAnchor(orphan), null);
+});
+
+test('ctxRing and tpsMeter land immediately left of the voice button even when toolbar.find returns the toggles group', function () {
+  const env = makeEnv();
+  env.load('src/modules/toolbar.js');
+  env.load('src/modules/ctxring.js');
+  env.load('src/modules/tpsmeter.js');
+  env.DCP.SEL.sendButton = '[data-dcp-send]';
+  const t = officialToolbar(env);
+  env.DCP.modules.toolbar.find = () => t.toggles;
+  const findById = (root, id) => {
+    let found = null;
+    const visit = (node) => {
+      if (found) return;
+      if (node.id === id || node.getAttribute('id') === id) { found = node; return; }
+      for (const child of node.children) visit(child);
+    };
+    visit(root);
+    return found;
+  };
+  env.doc.getElementById = (id) => findById(env.doc.body, id);
+  const ring = env.DCP.modules.ctxRing.inject();
+  const meter = env.DCP.modules.tpsMeter.inject();
+  assert.deepEqual(Array.from(t.right.children, (el) => (el === t.mic ? 'mic' : el === t.attach ? 'attach' : el === meter ? 'tps' : el === ring ? 'ring' : 'send')),
+    ['tps', 'ring', 'mic', 'attach', 'send']);
+  assert.equal(t.toggles.children.length, 2, 'toggles 组不再被塞入自定义控件');
 });

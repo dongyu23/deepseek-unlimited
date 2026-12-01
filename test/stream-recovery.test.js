@@ -1674,3 +1674,79 @@ test('user abort after upstream message_start still flushes exact ctx usage', as
   assert.equal(ctx.estimated, false);
   assert.equal(ctx.used, 77);
 });
+
+/* ---------- 兼容层结束原因 / 长思考 ---------- */
+
+test('normalizeStopReason accepts Anthropic and OpenAI finish reason vocabularies', function () {
+  const env = makeContext();
+  load(env.context, 'src/modules/demobridge.js');
+  const bridge = env.DCP.modules.demoBridge;
+  assert.equal(bridge.normalizeStopReason('end_turn'), 'end_turn');
+  assert.equal(bridge.normalizeStopReason('stop'), 'end_turn');
+  assert.equal(bridge.normalizeStopReason('length'), 'max_tokens');
+  assert.equal(bridge.normalizeStopReason('tool_calls'), 'tool_use');
+  assert.equal(bridge.normalizeStopReason('content_filter'), 'refusal');
+  assert.equal(bridge.normalizeStopReason(null), null);
+  assert.equal(bridge.normalizeStopReason('mystery'), null);
+  assert.equal(bridge.PUMP_IDLE_TIMEOUT_MS >= 120000, true, '研究类长思考至少给 120 秒');
+});
+
+test('intermediate message_delta with null stop_reason does not abort the stream', async function () {
+  const chunks = [
+    sse('message_start', { type: 'message_start', message: { model: 'fixture-model', usage: { input_tokens: 3, output_tokens: 0 } } }),
+    sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+    sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'OK' } }),
+    sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    sse('message_delta', { type: 'message_delta', delta: { stop_reason: null }, usage: { output_tokens: 1 } }),
+    sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } }),
+    sse('message_stop', { type: 'message_stop' })
+  ];
+  const result = await runBridge(function () { return Promise.resolve(responseFrom(chunks)); });
+  assert.equal(result.events.at(-1).type, 'message_stop');
+  assert.equal(result.events.at(-2).delta.stop_reason, 'end_turn');
+  assert.equal(activity(result.env, 'done'), true);
+  assert.deepEqual(result.toasts, []);
+});
+
+test('OpenAI-style finish_reason is normalized instead of rejected', async function () {
+  const chunks = [
+    sse('message_start', { type: 'message_start', message: { model: 'fixture-model', usage: { input_tokens: 3, output_tokens: 0 } } }),
+    sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+    sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'OK' } }),
+    sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    sse('message_delta', { type: 'message_delta', delta: { finish_reason: 'stop' }, usage: { output_tokens: 2 } }),
+    sse('message_stop', { type: 'message_stop' })
+  ];
+  const result = await runBridge(function () { return Promise.resolve(responseFrom(chunks)); });
+  assert.equal(result.events.at(-2).delta.stop_reason, 'end_turn');
+  assert.equal(activity(result.env, 'done'), true);
+  assert.deepEqual(result.toasts, []);
+});
+
+test('clean message_stop without a final message_delta completes as end_turn', async function () {
+  const chunks = [
+    sse('message_start', { type: 'message_start', message: { model: 'fixture-model', usage: { input_tokens: 3, output_tokens: 0 } } }),
+    sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+    sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'OK' } }),
+    sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    sse('message_stop', { type: 'message_stop' })
+  ];
+  const result = await runBridge(function () { return Promise.resolve(responseFrom(chunks)); });
+  assert.equal(result.events.at(-2).delta.stop_reason, 'end_turn');
+  assert.equal(result.events.at(-1).type, 'message_stop');
+  assert.equal(activity(result.env, 'done'), true);
+});
+
+test('a non-empty unknown stop reason is still a protocol error', async function () {
+  const chunks = [
+    sse('message_start', { type: 'message_start', message: { model: 'fixture-model', usage: { input_tokens: 3, output_tokens: 0 } } }),
+    sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+    sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'OK' } }),
+    sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'mystery' }, usage: { output_tokens: 2 } }),
+    sse('message_stop', { type: 'message_stop' })
+  ];
+  const result = await runBridge(function () { return Promise.resolve(responseFrom(chunks)); });
+  assert.equal(activity(result.env, 'error'), true);
+  assert.match(result.toasts[0], /stop_reason/);
+});

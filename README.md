@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.0.30-4D6BFE" alt="version 1.0.30">
+  <img src="https://img.shields.io/badge/version-1.0.32-4D6BFE" alt="version 1.0.32">
   <img src="https://img.shields.io/badge/license-MIT-22c55e" alt="license MIT">
   <img src="https://img.shields.io/github/stars/dongyu23/deepseek-unlimited?style=flat&color=4D6BFE" alt="GitHub stars">
   <img src="https://img.shields.io/badge/Tampermonkey-4.x%2B-f59e0b" alt="Tampermonkey 4.x+">
@@ -171,7 +171,12 @@
 ```bash
 npm test          # Node 内置测试（无需安装依赖）
 npm run build     # 拼接 src → deepseek-unlimited.user.js（约 450KB）
+npm run probe:layout  # 无头 Chrome 打开官网 chat-demo 注入脚本，输出占用环/速率读数落位 JSON 与截图
+npm run probe:repro   # 本地 HTTPS 模拟端点 + 官网 UI 发送默认提问，复现/验证桥接中断
 ```
+
+- `tools/headless-probe.mjs` — 官方 DOM 变更时的落位体检（macOS 需安装 Google Chrome，可用 `CHROME_BIN` 指定路径）
+- `tools/headless-repro.mjs` — 中断复现；模式：`normal | null-stop | finish-reason | idle-timeout | early-eof | context-400`
 
 - `src/core/` — 配置 / 选择器 / 工具 / i18n
 - `src/modules/` — 请求改写与设置面板、工具桥接、占用环、会话搜索、官方会话运行时、跨标签同步、思考秒表、官网动画、断流续接、编辑光标、代码下载、会话置顶、附件预览与官路上传、粘贴转 txt、标签页标题、工具条定位

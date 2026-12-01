@@ -40,7 +40,10 @@ var DemoBridge = {
   // 主请求头、SSE idle、搜索接口正文都要有硬 deadline；超时必须取消底层
   // reader/fetch，不能留下永远挂起的 Promise。
   MAIN_HEADERS_TIMEOUT_MS: 30000,
-  PUMP_IDLE_TIMEOUT_MS: 45000,
+  // 深度思考/工具调用前可能长时间没有 SSE 字节。45s 对研究类提问太短，
+  // 2026-12-01 无头复现：message_start 后 46s 才继续也会被误判为断流。
+  // 提高到 120s；真正挂死的请求仍由上层 fetch/用户停止收口
+  PUMP_IDLE_TIMEOUT_MS: 120000,
   SEARCH_API_TIMEOUT_MS: 20000,
   FILE_WAIT_TIMEOUT_MS: 8000,
   PERSIST_RETRY_MS: 250,
@@ -412,6 +415,18 @@ var DemoBridge = {
       if (typeof norm[k] === 'number' && norm[k] > (Number(target[k]) || 0)) target[k] = norm[k];
     }
     return target;
+  },
+
+  // Anthropic 兼容层的结束原因口径并不统一：Anthropic 用 stop_reason，
+  // OpenAI 转写层常用 finish_reason。统一映射回官方 demo 认识的 stop_reason
+  normalizeStopReason: function (value) {
+    if (value == null || value === '') return null;
+    var v = String(value).toLowerCase();
+    if (v === 'end_turn' || v === 'stop' || v === 'stop_sequence' || v === 'completed') return 'end_turn';
+    if (v === 'max_tokens' || v === 'length' || v === 'model_context_window_exceeded') return 'max_tokens';
+    if (v === 'tool_use' || v === 'tool_calls' || v === 'function_call') return 'tool_use';
+    if (v === 'refusal' || v === 'content_filter') return 'refusal';
+    return null;
   },
 
   // 通用 SSE 读取器：逐事件回调；返回累积的块/usage/stop_reason。
@@ -1474,13 +1489,25 @@ var DemoBridge = {
                 }
               }
             } else if (j.type === 'message_delta') {
-              if (!j.delta || ['end_turn', 'max_tokens', 'tool_use', 'refusal'].indexOf(j.delta.stop_reason) === -1) {
+              var delta = j.delta || {};
+              var rawStop = delta.stop_reason != null ? delta.stop_reason : delta.finish_reason;
+              var normalizedStop = self.normalizeStopReason(rawStop);
+              if (normalizedStop) {
+                roundSawDelta = true;
+                roundStop = normalizedStop;
+              } else if (rawStop != null && rawStop !== '') {
+                // 非空但无法识别才是真协议错误；null/缺省多为兼容层的中间 usage 更新
                 throw new Error('模型响应缺少有效的 stop_reason');
               }
-              roundSawDelta = true;
               // usage 已在回调顶部统一合并（任何事件上的 j.usage）
-              if (j.delta && j.delta.stop_reason) roundStop = j.delta.stop_reason;
               tpsEmit();
+            } else if (j.type === 'message_stop') {
+              // 少数兼容层只发 message_stop、不发最终 message_delta。流已经干净
+              // 结束就按 end_turn 收口；真正半途 EOF（没有 message_stop）仍在下面报错
+              if (!roundSawDelta) {
+                roundSawDelta = true;
+                roundStop = 'end_turn';
+              }
             }
           }, ac.signal);
           if (!roundSawDelta) throw new Error('模型响应在完成前中断');

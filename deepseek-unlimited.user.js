@@ -2,7 +2,7 @@
 // @name         DeepSeek Unlimited
 // @name:zh-CN   DeepSeek 不限流
 // @namespace    https://github.com/dongyu23/deepseek-unlimited
-// @version      1.0.30
+// @version      1.0.32
 // @description  Use your own API key in DeepSeek's official chat-demo page: any Anthropic-compatible model, no daily quota, no 7-day conversation expiry, no 40k-character input cap.
 // @description:zh-CN 在 DeepSeek 官方的 chat-demo 页面里用你自己的 API Key：任意 Anthropic 兼容模型，没有每日额度上限、没有 7 天不活跃断连、没有单次 4 万字输入限制。搜索/起名/思考/图片/上下文占用环全部保留官网体验。
 // @match        https://cdn.deepseek.com/chat-demo*
@@ -289,7 +289,7 @@ function pageWindow() {
 
 /* ---------- 全局命名空间 + 极简事件总线 ---------- */
 var DCP = {
-  version: '1.0.30',
+  version: '1.0.32',
   runtime: HAS_GM ? 'tampermonkey' : 'inject',
   pageWindow: pageWindow,
   bridge: Bridge,
@@ -682,6 +682,7 @@ var SELECTOR_CANDIDATES = {
     'textarea:not([aria-label="编辑消息"]):not([aria-label="Edit message"])'
   ],
   inputToolbar: [
+    '[class*="functionRow-"]',
     '.ec4f5d61',
     '[data-dcp-toolbar]',
     '[class*="inputToolbar-"]',
@@ -1703,7 +1704,7 @@ var I18N = {
     '上下文占用': 'Context usage',
     '上下文窗口': 'Context window',
     '显示上下文占用环': 'Show context usage ring',
-    '在输入工具条发送按钮一侧显示上下文占用环；关闭后仍会继续统计，只是不显示': 'Show the context usage ring beside the send button. When off, usage is still counted but hidden.',
+    '在输入工具条语音按钮左侧显示上下文占用环；关闭后仍会继续统计，只是不显示': 'Show the context usage ring to the left of the voice button. When off, usage is still counted but hidden.',
     '显示实时 TPS': 'Show live TPS',
     '在上下文占用环左侧显示实时输出速率（thinking + 正文 token/秒）；仅自定义模型桥接工作时生效': 'Show live output rate (thinking + text tokens per second) to the left of the context ring. Only active while the custom-model bridge is running.',
     '跨标签同步会话': 'Sync conversations across tabs',
@@ -1958,9 +1959,14 @@ var Toolbar = {
     return { count: count, direct: direct };
   },
 
+  // 含发送按钮的容器优先：官方 .functionRow-xxx 下有左右两组，左组
+  // .toggles-xxx（深度思考/智能搜索，flex:1）比整行更小，旧排序会把它当工具条，
+  // 占用环/速率读数被 append 到它末尾、落到整行正中（2026-12-01 无头实测）。
+  // 两组都有开关标签，唯一可靠的区别是右组才有发送按钮
   compare: function (a, b) {
-    var sa = this.size(a);
-    var sb = this.size(b);
+    var sa = this.size(a), sb = this.size(b);
+    var sendA = this.findSendButton(a) ? 1 : 0, sendB = this.findSendButton(b) ? 1 : 0;
+    if (sendA !== sendB) return sendB - sendA;
     if (sa.count !== sb.count) return sa.count - sb.count;
     if (sa.direct !== sb.direct) return sa.direct ? -1 : 1;
     return 0;
@@ -2013,10 +2019,10 @@ var Toolbar = {
   },
 
   /* ---------- 发送区锚点 ----------
-   * 占用环 / 速率读数要贴在发送按钮左侧。官方工具条左右两组都可能带
+   * 占用环 / 速率读数要贴在语音按钮左侧。官方工具条左右两组都可能带
    * flex:1，把控件插在 bar 的直接子级会让它落到整行正中
    * （2026-12-01 实测：tok/s 与占用环出现在「智能搜索」和麦克风之间）。
-   * 正确做法是进到发送按钮所在的右侧按钮组内部、紧贴发送按钮（的包裹层）。
+   * 正确做法是进到发送按钮所在的右侧按钮组内部、紧贴第一个按钮（语音按钮）。
    * 返回 { parent, ref }，调用方 parent.insertBefore(el, ref)；找不到返回 null。 */
   isButtonLike: function (el) {
     if (!el || el.nodeType !== 1) return false;
@@ -2033,12 +2039,22 @@ var Toolbar = {
   },
 
   sendAnchor: function (bar) {
+    if (!bar) return null;
+    // bar 里没有发送按钮（比如结构兜底选中了左侧开关组）：向上找最近的
+    // 含发送按钮的祖先，最多 6 层且不越过 body。锚点解析本身会落回发送
+    // 按钮所在的右侧按钮组内部，所以从哪一层祖先出发结果都一样
     var send = this.findSendButton(bar);
+    var host = bar, depth = 0;
+    while (!send && host && host.parentElement && host.parentElement !== document.body && depth < 6) {
+      host = host.parentElement;
+      send = this.findSendButton(host);
+      depth++;
+    }
     if (!send) return null;
     // 从发送按钮向上走：第一个「还含别的按钮」的容器就是右侧按钮组，
     // 此时 node 是发送按钮在该组里的包裹层——控件插在 node 前面
     var node = send;
-    while (node && node.parentElement && node.parentElement !== bar) {
+    while (node && node.parentElement && node.parentElement !== host) {
       var parent = node.parentElement;
       var sibling = false;
       for (var i = 0; i < parent.children.length; i++) {
@@ -2048,12 +2064,45 @@ var Toolbar = {
       if (sibling) return { parent: parent, ref: node };
       node = parent;
     }
-    if (!node || node.parentElement !== bar) return null;
-    if (node === send) return { parent: bar, ref: send };
-    // 发送按钮的包裹层是 bar 的直接子级且里面只有它：进包裹层内部紧贴发送按钮
+    if (!node || node.parentElement !== host) return null;
+    if (node === send) return { parent: host, ref: send };
+    // 发送按钮的包裹层是 host 的直接子级且里面只有它：进包裹层内部紧贴发送按钮
     var inner = send;
     while (inner.parentElement && inner.parentElement !== node) inner = inner.parentElement;
     return { parent: node, ref: inner };
+  },
+
+  // 用户要求的落位：紧贴语音按钮左侧。右侧按钮组里第一个 button-like
+  // 子级就是语音按钮（官网当前结构：right > [voice][attach][空 wrapper][send]）。
+  // 找不到右侧组/语音按钮时退回 sendAnchor，至少仍贴近发送区
+  voiceAnchor: function (bar) {
+    if (!bar) return null;
+    var send = this.findSendButton(bar);
+    var host = bar, depth = 0;
+    while (!send && host && host.parentElement && host.parentElement !== document.body && depth < 6) {
+      host = host.parentElement;
+      send = this.findSendButton(host);
+      depth++;
+    }
+    if (!send) return this.sendAnchor(bar);
+    // 从发送按钮向上找第一个「还有别的按钮」的容器，即右侧按钮组。
+    // 不能把整行 functionRow 当右组：它的左组也含按钮，会误插到深度思考左边
+    var node = send;
+    while (node && node.parentElement && node.parentElement !== host && node.parentElement !== document.body) {
+      var parent = node.parentElement;
+      var hasSibling = false;
+      for (var i = 0; i < parent.children.length; i++) {
+        var child = parent.children[i];
+        if (child !== node && this.isButtonLike(child)) { hasSibling = true; break; }
+      }
+      if (hasSibling) {
+        for (var j = 0; j < parent.children.length; j++) {
+          if (this.isButtonLike(parent.children[j])) return { parent: parent, ref: parent.children[j] };
+        }
+      }
+      node = parent;
+    }
+    return this.sendAnchor(bar);
   }
 };
 DCP.modules.toolbar = Toolbar;
@@ -3735,7 +3784,7 @@ var DemoApi = {
       DCP.t('所用模型的上下文窗口（tokens）。可填 128000，也可写 128k / 1m。输入框旁的圆圈按 占用/窗口 显示百分比'), false, null, null),
       DCP.t('所用模型的上下文窗口（tokens）。可填 128000，也可写 128k / 1m。输入框旁的圆圈按 占用/窗口 显示百分比')));
     advBox.appendChild(mkSwitch('显示上下文占用环', 'showCtxRing',
-      DCP.t('在输入工具条发送按钮一侧显示上下文占用环；关闭后仍会继续统计，只是不显示')));
+      DCP.t('在输入工具条语音按钮左侧显示上下文占用环；关闭后仍会继续统计，只是不显示')));
     advBox.appendChild(mkSwitch('显示实时 TPS', 'showTps',
       DCP.t('在上下文占用环左侧显示实时输出速率（thinking + 正文 token/秒）；仅自定义模型桥接工作时生效')));
     advBox.appendChild(mkSwitch('跨标签同步会话', 'sessionSync',
@@ -3977,7 +4026,10 @@ var DemoBridge = {
   // 主请求头、SSE idle、搜索接口正文都要有硬 deadline；超时必须取消底层
   // reader/fetch，不能留下永远挂起的 Promise。
   MAIN_HEADERS_TIMEOUT_MS: 30000,
-  PUMP_IDLE_TIMEOUT_MS: 45000,
+  // 深度思考/工具调用前可能长时间没有 SSE 字节。45s 对研究类提问太短，
+  // 2026-12-01 无头复现：message_start 后 46s 才继续也会被误判为断流。
+  // 提高到 120s；真正挂死的请求仍由上层 fetch/用户停止收口
+  PUMP_IDLE_TIMEOUT_MS: 120000,
   SEARCH_API_TIMEOUT_MS: 20000,
   FILE_WAIT_TIMEOUT_MS: 8000,
   PERSIST_RETRY_MS: 250,
@@ -4349,6 +4401,18 @@ var DemoBridge = {
       if (typeof norm[k] === 'number' && norm[k] > (Number(target[k]) || 0)) target[k] = norm[k];
     }
     return target;
+  },
+
+  // Anthropic 兼容层的结束原因口径并不统一：Anthropic 用 stop_reason，
+  // OpenAI 转写层常用 finish_reason。统一映射回官方 demo 认识的 stop_reason
+  normalizeStopReason: function (value) {
+    if (value == null || value === '') return null;
+    var v = String(value).toLowerCase();
+    if (v === 'end_turn' || v === 'stop' || v === 'stop_sequence' || v === 'completed') return 'end_turn';
+    if (v === 'max_tokens' || v === 'length' || v === 'model_context_window_exceeded') return 'max_tokens';
+    if (v === 'tool_use' || v === 'tool_calls' || v === 'function_call') return 'tool_use';
+    if (v === 'refusal' || v === 'content_filter') return 'refusal';
+    return null;
   },
 
   // 通用 SSE 读取器：逐事件回调；返回累积的块/usage/stop_reason。
@@ -5411,13 +5475,25 @@ var DemoBridge = {
                 }
               }
             } else if (j.type === 'message_delta') {
-              if (!j.delta || ['end_turn', 'max_tokens', 'tool_use', 'refusal'].indexOf(j.delta.stop_reason) === -1) {
+              var delta = j.delta || {};
+              var rawStop = delta.stop_reason != null ? delta.stop_reason : delta.finish_reason;
+              var normalizedStop = self.normalizeStopReason(rawStop);
+              if (normalizedStop) {
+                roundSawDelta = true;
+                roundStop = normalizedStop;
+              } else if (rawStop != null && rawStop !== '') {
+                // 非空但无法识别才是真协议错误；null/缺省多为兼容层的中间 usage 更新
                 throw new Error('模型响应缺少有效的 stop_reason');
               }
-              roundSawDelta = true;
               // usage 已在回调顶部统一合并（任何事件上的 j.usage）
-              if (j.delta && j.delta.stop_reason) roundStop = j.delta.stop_reason;
               tpsEmit();
+            } else if (j.type === 'message_stop') {
+              // 少数兼容层只发 message_stop、不发最终 message_delta。流已经干净
+              // 结束就按 end_turn 收口；真正半途 EOF（没有 message_stop）仍在下面报错
+              if (!roundSawDelta) {
+                roundSawDelta = true;
+                roundStop = 'end_turn';
+              }
             }
           }, ac.signal);
           if (!roundSawDelta) throw new Error('模型响应在完成前中断');
@@ -5546,7 +5622,7 @@ DCP.modules.demoBridge = DemoBridge;
  * 数据来源：demobridge 在每轮工具结果追加后按当前 messages 估算，并在最终
  * 轮优先采用响应 usage 的精确值，经 'ctx:api' 事件广播。事件自带请求发起时
  * 固定的 sessionId/requestId；切会话后过期事件直接丢弃。本模块只负责把
- * 占用/窗口画成一个环，注入在输入工具条里、发送按钮一侧。配了第三方端点
+ * 占用/窗口画成一个环，注入在输入工具条里、语音按钮左侧。配了第三方端点
  * （桥接活动）时常驻显示（首次对话前显示 0%）；总开关关、或端点是官方/
  * 未配（桥接不跑、永远没有数据）时隐藏。
  * ============================================================ */
@@ -5602,11 +5678,11 @@ var CtxRing = {
       'stroke-width="2.5" stroke-linecap="round" stroke-dasharray="' + C.toFixed(2) + '" stroke-dashoffset="' + C.toFixed(2) + '" ' +
       'transform="rotate(-90 11 11)"></circle></svg>';
     btn.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); });
-    // 位置：发送按钮左侧（ZCode 式：环挨着发送区）。必须进到发送按钮所在的
-    // 右侧按钮组内部——官方左右两组都可能带 flex:1，插在 bar 直接子级会落到
-    // 整行正中（2026-12-01 实测）。锚点解析见 Toolbar.sendAnchor
-    var anchor = DCP.modules.toolbar && typeof DCP.modules.toolbar.sendAnchor === 'function'
-      ? DCP.modules.toolbar.sendAnchor(bar) : null;
+    // 位置：语音按钮左侧（用户指定）。必须进到右侧按钮组内部——官方左右两组
+    // 都可能带 flex:1，插在 bar 直接子级会落到整行正中（2026-12-01 无头实测）。
+    // 锚点解析见 Toolbar.voiceAnchor
+    var anchor = DCP.modules.toolbar && typeof DCP.modules.toolbar.voiceAnchor === 'function'
+      ? DCP.modules.toolbar.voiceAnchor(bar) : null;
     if (anchor && anchor.parent) anchor.parent.insertBefore(btn, anchor.ref);
     else bar.appendChild(btn);
     return btn;
@@ -5913,16 +5989,16 @@ var TpsMeter = {
       'font-variant-numeric:tabular-nums;white-space:nowrap;flex:0 0 auto;margin:0 4px 0 0;opacity:.72';
     el.textContent = DCP.t('-- tok/s');
 
-    // 位置：占用环左侧；环在就贴着环（环已经落在发送按钮所在的右侧按钮组里）。
-    // 环不在时按同一套锚点规则进右侧按钮组、紧贴发送按钮（Toolbar.sendAnchor）——
-    // 旧逻辑把读数插在 bar 直接子级，官方左右两组都带 flex:1 时会落到整行正中
+    // 位置：占用环左侧；环在就贴着环（环已经落在语音按钮左侧，可能在
+    // toolbar.find() 返回的容器之外——所以只认环本身是否还连在文档里）。
+    // 环不在时按同一套锚点规则进右侧按钮组、紧贴语音按钮（Toolbar.voiceAnchor）
     var ring = document.getElementById('dcp-ctx-ring');
-    if (ring && ring.parentElement && bar.contains(ring)) {
+    if (ring && ring.parentElement && ring.isConnected) {
       ring.parentElement.insertBefore(el, ring);
       return el;
     }
-    var anchor = DCP.modules.toolbar && typeof DCP.modules.toolbar.sendAnchor === 'function'
-      ? DCP.modules.toolbar.sendAnchor(bar) : null;
+    var anchor = DCP.modules.toolbar && typeof DCP.modules.toolbar.voiceAnchor === 'function'
+      ? DCP.modules.toolbar.voiceAnchor(bar) : null;
     if (anchor && anchor.parent) anchor.parent.insertBefore(el, anchor.ref);
     else bar.appendChild(el);
     return el;
