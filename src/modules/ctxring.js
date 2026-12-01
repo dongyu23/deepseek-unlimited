@@ -60,12 +60,12 @@ var CtxRing = {
       'stroke-width="2.5" stroke-linecap="round" stroke-dasharray="' + C.toFixed(2) + '" stroke-dashoffset="' + C.toFixed(2) + '" ' +
       'transform="rotate(-90 11 11)"></circle></svg>';
     btn.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); });
-    // 位置：发送按钮左侧（ZCode 式：环挨着发送区）。发送按钮可能嵌在中间层
-    // （如 right-xxx 容器），先向上找到属于 bar 的直接子级再插
-    var sendBtn = bar.querySelector('[class*="sendButton"]');
-    var ref = sendBtn;
-    while (ref && ref.parentElement && ref.parentElement !== bar) ref = ref.parentElement;
-    if (ref && ref.parentElement === bar) bar.insertBefore(btn, ref);
+    // 位置：发送按钮左侧（ZCode 式：环挨着发送区）。必须进到发送按钮所在的
+    // 右侧按钮组内部——官方左右两组都可能带 flex:1，插在 bar 直接子级会落到
+    // 整行正中（2026-12-01 实测）。锚点解析见 Toolbar.sendAnchor
+    var anchor = DCP.modules.toolbar && typeof DCP.modules.toolbar.sendAnchor === 'function'
+      ? DCP.modules.toolbar.sendAnchor(bar) : null;
+    if (anchor && anchor.parent) anchor.parent.insertBefore(btn, anchor.ref);
     else bar.appendChild(btn);
     return btn;
   },
@@ -283,12 +283,15 @@ var CtxRing = {
       if (runtime && typeof runtime.currentSessionId === 'function') self.restoreSession(runtime.currentSessionId());
       DCP.on('ctx:api', function (p) {
         if (!p || !(p.used > 0)) return;
+        // 请求纪元是唯一的丢弃依据：SessionRuntime 在已确认会话之间切换时会
+        // invalidateRequests()，上一会话的迟到事件在这里被拒。此前还额外比对
+        // SessionRuntime 当前 id 与事件 sessionId，但两者来自不同时刻的
+        // IndexedDB/侧栏解析，瞬时不一致就会把本轮精确 usage 整条丢掉，环停在
+        // 上一轮工具轮留下的「估算」快照上（2026-12-01 实测）。会话身份不由
+        // 本事件改写（update 不碰 _sessionId），无需再按 id 过滤
         var tracker = DCP.modules && DCP.modules.demoSearch;
         if (p.requestId && tracker && typeof tracker.isRequestCurrent === 'function' &&
             !tracker.isRequestCurrent(p)) return;
-        var runtime = DCP.modules && DCP.modules.sessionRuntime;
-        var activeSid = runtime && typeof runtime.currentSessionId === 'function' ? runtime.currentSessionId() : null;
-        if (p.sessionId && activeSid && p.sessionId !== activeSid) return;
         self.update(p);
       });
       // 常驻显隐由「总开关 + 桥接是否活动」共同决定：关→隐藏；开且桥接在跑

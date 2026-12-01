@@ -40,16 +40,18 @@ var TpsMeter = {
       'font-variant-numeric:tabular-nums;white-space:nowrap;flex:0 0 auto;margin:0 4px 0 0;opacity:.72';
     el.textContent = DCP.t('-- tok/s');
 
+    // 位置：占用环左侧；环在就贴着环（环已经落在发送按钮所在的右侧按钮组里）。
+    // 环不在时按同一套锚点规则进右侧按钮组、紧贴发送按钮（Toolbar.sendAnchor）——
+    // 旧逻辑把读数插在 bar 直接子级，官方左右两组都带 flex:1 时会落到整行正中
     var ring = document.getElementById('dcp-ctx-ring');
-    if (ring && ring.parentElement === bar) {
-      bar.insertBefore(el, ring);
-    } else {
-      var sendBtn = bar.querySelector('[class*="sendButton"]');
-      var ref = sendBtn;
-      while (ref && ref.parentElement && ref.parentElement !== bar) ref = ref.parentElement;
-      if (ref && ref.parentElement === bar) bar.insertBefore(el, ref);
-      else bar.appendChild(el);
+    if (ring && ring.parentElement && bar.contains(ring)) {
+      ring.parentElement.insertBefore(el, ring);
+      return el;
     }
+    var anchor = DCP.modules.toolbar && typeof DCP.modules.toolbar.sendAnchor === 'function'
+      ? DCP.modules.toolbar.sendAnchor(bar) : null;
+    if (anchor && anchor.parent) anchor.parent.insertBefore(el, anchor.ref);
+    else bar.appendChild(el);
     return el;
   },
 

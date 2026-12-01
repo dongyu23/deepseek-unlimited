@@ -2,7 +2,7 @@
 // @name         DeepSeek Unlimited
 // @name:zh-CN   DeepSeek 不限流
 // @namespace    https://github.com/dongyu23/deepseek-unlimited
-// @version      1.0.29
+// @version      1.0.30
 // @description  Use your own API key in DeepSeek's official chat-demo page: any Anthropic-compatible model, no daily quota, no 7-day conversation expiry, no 40k-character input cap.
 // @description:zh-CN 在 DeepSeek 官方的 chat-demo 页面里用你自己的 API Key：任意 Anthropic 兼容模型，没有每日额度上限、没有 7 天不活跃断连、没有单次 4 万字输入限制。搜索/起名/思考/图片/上下文占用环全部保留官网体验。
 // @match        https://cdn.deepseek.com/chat-demo*
@@ -289,7 +289,7 @@ function pageWindow() {
 
 /* ---------- 全局命名空间 + 极简事件总线 ---------- */
 var DCP = {
-  version: '1.0.29',
+  version: '1.0.30',
   runtime: HAS_GM ? 'tampermonkey' : 'inject',
   pageWindow: pageWindow,
   bridge: Bridge,
@@ -2010,6 +2010,50 @@ var Toolbar = {
     if (!candidates.length) return null;
     candidates.sort(Toolbar.compare.bind(Toolbar));
     return candidates[0];
+  },
+
+  /* ---------- 发送区锚点 ----------
+   * 占用环 / 速率读数要贴在发送按钮左侧。官方工具条左右两组都可能带
+   * flex:1，把控件插在 bar 的直接子级会让它落到整行正中
+   * （2026-12-01 实测：tok/s 与占用环出现在「智能搜索」和麦克风之间）。
+   * 正确做法是进到发送按钮所在的右侧按钮组内部、紧贴发送按钮（的包裹层）。
+   * 返回 { parent, ref }，调用方 parent.insertBefore(el, ref)；找不到返回 null。 */
+  isButtonLike: function (el) {
+    if (!el || el.nodeType !== 1) return false;
+    return el.tagName === 'BUTTON' || el.getAttribute('role') === 'button' ||
+      !!(el.querySelector && el.querySelector('button,[role="button"]'));
+  },
+
+  findSendButton: function (bar) {
+    if (!bar || !bar.querySelector) return null;
+    var preferred = (DCP.SEL && DCP.SEL.sendButton) || '';
+    var hit = preferred ? bar.querySelector(preferred) : null;
+    if (hit) return hit;
+    return bar.querySelector('[class*="sendButton"],[class*="sendBtn"],[class*="SendButton"]');
+  },
+
+  sendAnchor: function (bar) {
+    var send = this.findSendButton(bar);
+    if (!send) return null;
+    // 从发送按钮向上走：第一个「还含别的按钮」的容器就是右侧按钮组，
+    // 此时 node 是发送按钮在该组里的包裹层——控件插在 node 前面
+    var node = send;
+    while (node && node.parentElement && node.parentElement !== bar) {
+      var parent = node.parentElement;
+      var sibling = false;
+      for (var i = 0; i < parent.children.length; i++) {
+        var child = parent.children[i];
+        if (child !== node && this.isButtonLike(child)) { sibling = true; break; }
+      }
+      if (sibling) return { parent: parent, ref: node };
+      node = parent;
+    }
+    if (!node || node.parentElement !== bar) return null;
+    if (node === send) return { parent: bar, ref: send };
+    // 发送按钮的包裹层是 bar 的直接子级且里面只有它：进包裹层内部紧贴发送按钮
+    var inner = send;
+    while (inner.parentElement && inner.parentElement !== node) inner = inner.parentElement;
+    return { parent: node, ref: inner };
   }
 };
 DCP.modules.toolbar = Toolbar;
@@ -4259,6 +4303,54 @@ var DemoBridge = {
     return 'event: ' + type + '\ndata: ' + JSON.stringify(obj) + '\n\n';
   },
 
+  /* ---------- usage 归一 ----------
+   * Anthropic 协议：input_tokens 是未命中缓存的输入，cache_read/creation 是
+   * 缓存部分，三者相加才是本次请求的上下文占用。不少 Anthropic 兼容层
+   * （OpenAI 风格转写）仍透出 prompt_tokens / completion_tokens，而且
+   * prompt_tokens 已含缓存命中部分——直接当 input_tokens 再加上
+   * prompt_cache_hit_tokens 会把命中部分算两遍。这里统一换算成 Anthropic 口径：
+   * input_tokens = prompt_tokens - 命中，cache_read = 命中。
+   * 没有命中字段时 input_tokens = prompt_tokens。 */
+  USAGE_KEYS: ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'],
+  CACHE_HIT_ALIASES: ['cache_read_input_tokens', 'prompt_cache_hit_tokens', 'cached_tokens'],
+  normalizeUsage: function (u) {
+    var out = null;
+    function put(key, value) {
+      if (typeof value !== 'number' || !isFinite(value) || value < 0) return;
+      out = out || {};
+      out[key] = value;
+    }
+    if (!u || typeof u !== 'object') return out;
+    var prompt = typeof u.prompt_tokens === 'number' ? u.prompt_tokens
+      : (typeof u.input_tokens === 'number' ? u.input_tokens : null);
+    var hit = 0, hitKey = '';
+    for (var i = 0; i < this.CACHE_HIT_ALIASES.length; i++) {
+      if (typeof u[this.CACHE_HIT_ALIASES[i]] === 'number') { hit = u[hitKey = this.CACHE_HIT_ALIASES[i]]; break; }
+    }
+    if (prompt != null) {
+      // OpenAI 口径（prompt_tokens 含命中）才扣减；Anthropic 的 input_tokens 本身就不含
+      var inclusive = typeof u.prompt_tokens === 'number' && hitKey && hitKey !== 'cache_read_input_tokens';
+      put('input_tokens', inclusive ? Math.max(0, prompt - hit) : prompt);
+    }
+    put('output_tokens', typeof u.output_tokens === 'number' ? u.output_tokens : u.completion_tokens);
+    put('cache_creation_input_tokens', u.cache_creation_input_tokens);
+    // 只有端点真的给了命中字段才写入，避免凭空造出 0 让空 usage 变成「有值」
+    if (u.cache_read_input_tokens != null) put('cache_read_input_tokens', u.cache_read_input_tokens);
+    else if (hitKey) put('cache_read_input_tokens', hit);
+    return out;
+  },
+  // 按字段合并到 target：0 不覆盖已有值，正值以较大者为准（协议内累计量单调）
+  mergeUsage: function (target, u) {
+    var norm = this.normalizeUsage(u);
+    if (!norm) return target;
+    target = target || {};
+    for (var i = 0; i < this.USAGE_KEYS.length; i++) {
+      var k = this.USAGE_KEYS[i];
+      if (typeof norm[k] === 'number' && norm[k] > (Number(target[k]) || 0)) target[k] = norm[k];
+    }
+    return target;
+  },
+
   // 通用 SSE 读取器：逐事件回调；返回累积的块/usage/stop_reason。
   // 兼容 LF / CRLF / CR、多行 data:、无空行结尾的 EOF 残事件；阻塞和中止
   // 都会向调用方抛出，由主流程统一转成 error 事件并关闭流。
@@ -5062,9 +5154,10 @@ var DemoBridge = {
       var nextIdx = function () { return idx++; };
       var usage = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
       var addUsage = function (u) {
-        if (!u) return;
-        ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'].forEach(function (k) {
-          if (typeof u[k] === 'number') usage[k] += u[k];
+        var norm = self.normalizeUsage(u);
+        if (!norm) return;
+        self.USAGE_KEYS.forEach(function (k) {
+          if (typeof norm[k] === 'number') usage[k] += norm[k];
         });
       };
       var wantTitle = !!(body.title && body.title.enabled);
@@ -5092,6 +5185,7 @@ var DemoBridge = {
         }
       }
       var roundSawDelta = false;
+      var roundSawStart = false;
       try {
         if (ac.signal.aborted) throw self.abortError();
         push(self.sseEvent('message_start', {
@@ -5190,6 +5284,13 @@ var DemoBridge = {
           var exact = !forceEstimate && exactUsed > 0;
           var used = exact ? exactUsed : estTotal;
           var estimated = !exact;
+          // 最终轮仍拿不到 input usage 时留一条诊断：端点到底回了什么形状的 usage
+          // （控制台可见），便于判断是端点没回、还是协议字段不标准需要再补映射
+          if (estimated && !forceEstimate) {
+            console.log('[DCP] ctx usage: no input usage from endpoint, falling back to estimate', {
+              round: toolRoundIndex, usage: roundUsage || null
+            });
+          }
           if (used > 0) {
             DCP.emit('ctx:api', eventMeta({
               used: used,
@@ -5236,30 +5337,34 @@ var DemoBridge = {
           // usage 合并：Anthropic 系把 input 类放在 message_start.message.usage、
           // output 放在 message_delta.usage，很多第三方端点只给其中一个——
           // 以前只读 message_delta，遇到「只在 message_start 给 input_tokens」
-          // 的端点就算出 used=0，圆圈永远显示 0%。这里按字段合并，0 不覆盖已有值
-          var mergeUsage = function (u) {
-            if (!u) return;
-            roundUsage = roundUsage || {};
-            ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'].forEach(function (k) {
-              if (typeof u[k] === 'number' && (roundUsage[k] == null || u[k] > 0)) roundUsage[k] = u[k];
-            });
-          };
+          // 的端点就算出 used=0，圆圈永远显示 0%。这里按字段合并，0 不覆盖已有值。
+          // 另外任何事件上挂的 usage 都收（StepFun 在 delta 上带累计
+          // output_tokens；个别端点到 message_stop 才给 usage），OpenAI 风格
+          // 字段由 normalizeUsage 换算
+          var mergeUsage = function (u) { roundUsage = self.mergeUsage(roundUsage, u); };
           roundSawDelta = false;
+          // 本轮是否已收到 message_start：异常收口时只有它到了才有精确 input usage 可发
+          roundSawStart = false;
           await self.pump(resp.body, function (j) {
             if (j.type === 'message_start' && j.message && j.message.model) respModel = j.message.model;
             if (j.type === 'message_start') {
+              roundSawStart = true;
               tps.roundStart = performance.now();
               tps.liveTokens = 0; tps.liveAuth = 0; tps.liveTrusted = false;
             }
             if (j.type === 'message_start' && j.message) mergeUsage(j.message.usage);
+            if (j.usage) mergeUsage(j.usage);
             // 实时 token 数：端点在 delta 上带了累计 usage.output_tokens 就直接用。
             // message_start 里那个 0/1 是 Anthropic 协议的占位值，不算；逐 delta
             // 的值要亲眼见过它递增一次才采信（防某个端点每个 delta 都回同一个
             // 占位数）；message_delta 回的按协议就是这一轮的完整输出量
-            if (j.type !== 'message_start' && j.usage && Number(j.usage.output_tokens) > 0) {
-              var uOut = Number(j.usage.output_tokens);
-              if (j.type === 'message_delta' || (uOut > tps.liveAuth && tps.liveAuth > 0)) tps.liveTrusted = true;
-              if (uOut > tps.liveAuth) tps.liveAuth = uOut;
+            if (j.type !== 'message_start' && j.usage) {
+              var uNorm = self.normalizeUsage(j.usage);
+              var uOut = uNorm ? (Number(uNorm.output_tokens) || 0) : 0;
+              if (uOut > 0) {
+                if (j.type === 'message_delta' || (uOut > tps.liveAuth && tps.liveAuth > 0)) tps.liveTrusted = true;
+                if (uOut > tps.liveAuth) tps.liveAuth = uOut;
+              }
             }
             if (j.type === 'content_block_start') {
               var cb = j.content_block || {};
@@ -5310,7 +5415,7 @@ var DemoBridge = {
                 throw new Error('模型响应缺少有效的 stop_reason');
               }
               roundSawDelta = true;
-              mergeUsage(j.usage);
+              // usage 已在回调顶部统一合并（任何事件上的 j.usage）
               if (j.delta && j.delta.stop_reason) roundStop = j.delta.stop_reason;
               tpsEmit();
             }
@@ -5388,7 +5493,22 @@ var DemoBridge = {
         push(self.sseEvent('message_stop', { type: 'message_stop' }));
         finalize('done', 'done', sr, false);
       } catch (e) {
+        // 用户停止 / 断流 / 端点报错：正常收尾那次的 emitCtxUsage(false) 不会
+        // 执行，环会停在上一工具轮留下的「估算」快照（2026-12-01 实测）。本轮
+        // message_start 已给出精确 input usage 时照样按精确值收口——当前上下文
+        // 就是本次请求的输入，与正常收尾同一口径。只有本轮真正开始过才发：
+        // 连接在 message_start 之前就断时 roundUsage 为空，没有精确值可发
+        var flushCtx = function () {
+          if (!roundSawStart || typeof emitCtxUsage !== 'function' || !roundUsage) return;
+          var exact = (Number(roundUsage.input_tokens) || 0) +
+            (Number(roundUsage.cache_read_input_tokens) || 0) +
+            (Number(roundUsage.cache_creation_input_tokens) || 0);
+          if (exact > 0) {
+            try { emitCtxUsage(false); } catch (ce) { console.warn('[DCP] flush ctx usage failed', ce); }
+          }
+        };
         if (Utils.isAbortError(e)) {
+          flushCtx();
           finalize('stopped', 'stopped', null, true);
           return;
         }
@@ -5398,6 +5518,7 @@ var DemoBridge = {
         if (kept) {
           console.warn('[DCP] stream interrupted; marked partial answer as max_tokens for continuation', e);
         }
+        flushCtx();
         finalize('error', kept ? 'done' : 'error', kept ? 'max_tokens' : null, true);
       }
     })().catch(function (e) {
@@ -5481,12 +5602,12 @@ var CtxRing = {
       'stroke-width="2.5" stroke-linecap="round" stroke-dasharray="' + C.toFixed(2) + '" stroke-dashoffset="' + C.toFixed(2) + '" ' +
       'transform="rotate(-90 11 11)"></circle></svg>';
     btn.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); });
-    // 位置：发送按钮左侧（ZCode 式：环挨着发送区）。发送按钮可能嵌在中间层
-    // （如 right-xxx 容器），先向上找到属于 bar 的直接子级再插
-    var sendBtn = bar.querySelector('[class*="sendButton"]');
-    var ref = sendBtn;
-    while (ref && ref.parentElement && ref.parentElement !== bar) ref = ref.parentElement;
-    if (ref && ref.parentElement === bar) bar.insertBefore(btn, ref);
+    // 位置：发送按钮左侧（ZCode 式：环挨着发送区）。必须进到发送按钮所在的
+    // 右侧按钮组内部——官方左右两组都可能带 flex:1，插在 bar 直接子级会落到
+    // 整行正中（2026-12-01 实测）。锚点解析见 Toolbar.sendAnchor
+    var anchor = DCP.modules.toolbar && typeof DCP.modules.toolbar.sendAnchor === 'function'
+      ? DCP.modules.toolbar.sendAnchor(bar) : null;
+    if (anchor && anchor.parent) anchor.parent.insertBefore(btn, anchor.ref);
     else bar.appendChild(btn);
     return btn;
   },
@@ -5704,12 +5825,15 @@ var CtxRing = {
       if (runtime && typeof runtime.currentSessionId === 'function') self.restoreSession(runtime.currentSessionId());
       DCP.on('ctx:api', function (p) {
         if (!p || !(p.used > 0)) return;
+        // 请求纪元是唯一的丢弃依据：SessionRuntime 在已确认会话之间切换时会
+        // invalidateRequests()，上一会话的迟到事件在这里被拒。此前还额外比对
+        // SessionRuntime 当前 id 与事件 sessionId，但两者来自不同时刻的
+        // IndexedDB/侧栏解析，瞬时不一致就会把本轮精确 usage 整条丢掉，环停在
+        // 上一轮工具轮留下的「估算」快照上（2026-12-01 实测）。会话身份不由
+        // 本事件改写（update 不碰 _sessionId），无需再按 id 过滤
         var tracker = DCP.modules && DCP.modules.demoSearch;
         if (p.requestId && tracker && typeof tracker.isRequestCurrent === 'function' &&
             !tracker.isRequestCurrent(p)) return;
-        var runtime = DCP.modules && DCP.modules.sessionRuntime;
-        var activeSid = runtime && typeof runtime.currentSessionId === 'function' ? runtime.currentSessionId() : null;
-        if (p.sessionId && activeSid && p.sessionId !== activeSid) return;
         self.update(p);
       });
       // 常驻显隐由「总开关 + 桥接是否活动」共同决定：关→隐藏；开且桥接在跑
@@ -5789,16 +5913,18 @@ var TpsMeter = {
       'font-variant-numeric:tabular-nums;white-space:nowrap;flex:0 0 auto;margin:0 4px 0 0;opacity:.72';
     el.textContent = DCP.t('-- tok/s');
 
+    // 位置：占用环左侧；环在就贴着环（环已经落在发送按钮所在的右侧按钮组里）。
+    // 环不在时按同一套锚点规则进右侧按钮组、紧贴发送按钮（Toolbar.sendAnchor）——
+    // 旧逻辑把读数插在 bar 直接子级，官方左右两组都带 flex:1 时会落到整行正中
     var ring = document.getElementById('dcp-ctx-ring');
-    if (ring && ring.parentElement === bar) {
-      bar.insertBefore(el, ring);
-    } else {
-      var sendBtn = bar.querySelector('[class*="sendButton"]');
-      var ref = sendBtn;
-      while (ref && ref.parentElement && ref.parentElement !== bar) ref = ref.parentElement;
-      if (ref && ref.parentElement === bar) bar.insertBefore(el, ref);
-      else bar.appendChild(el);
+    if (ring && ring.parentElement && bar.contains(ring)) {
+      ring.parentElement.insertBefore(el, ring);
+      return el;
     }
+    var anchor = DCP.modules.toolbar && typeof DCP.modules.toolbar.sendAnchor === 'function'
+      ? DCP.modules.toolbar.sendAnchor(bar) : null;
+    if (anchor && anchor.parent) anchor.parent.insertBefore(el, anchor.ref);
+    else bar.appendChild(el);
     return el;
   },
 

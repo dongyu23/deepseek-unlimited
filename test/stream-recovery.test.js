@@ -1577,3 +1577,100 @@ test('bridge waits for deferred attachment readiness before the first upstream r
   assert.equal(payload.messages[0].content[0].type, 'text');
   assert.match(payload.messages[0].content[0].text, /ready attachment text/);
 });
+
+/* ---------- 上下文占用：usage 对接 ---------- */
+
+function plain(value) { return JSON.parse(JSON.stringify(value)); }
+function lastCtx(env) {
+  const list = env.events.filter(function (e) { return e.name === 'ctx:api'; });
+  return list.length ? list[list.length - 1].payload : null;
+}
+
+test('normalizeUsage maps OpenAI-style fields without double counting cache hits', function () {
+  const env = makeContext();
+  load(env.context, 'src/modules/demobridge.js');
+  const bridge = env.DCP.modules.demoBridge;
+  // OpenAI 口径：prompt_tokens 已含命中部分 → input = prompt - hit，cache_read = hit
+  assert.deepEqual(plain(bridge.normalizeUsage({ prompt_tokens: 100, completion_tokens: 12, prompt_cache_hit_tokens: 40 })),
+    { input_tokens: 60, output_tokens: 12, cache_read_input_tokens: 40 });
+  // Anthropic 口径：input_tokens 本身不含命中，不能再扣
+  assert.deepEqual(plain(bridge.normalizeUsage({ input_tokens: 60, output_tokens: 12, cache_read_input_tokens: 40, cache_creation_input_tokens: 5 })),
+    { input_tokens: 60, output_tokens: 12, cache_creation_input_tokens: 5, cache_read_input_tokens: 40 });
+  // 没有命中字段：input = prompt
+  assert.deepEqual(plain(bridge.normalizeUsage({ prompt_tokens: 100, completion_tokens: 3 })), { input_tokens: 100, output_tokens: 3 });
+  // 非数值 / 空对象
+  assert.equal(bridge.normalizeUsage(null), null);
+  assert.equal(bridge.normalizeUsage({ input_tokens: 'x' }), null);
+  // 合并：0 不覆盖、正值取大
+  const merged = bridge.mergeUsage(bridge.mergeUsage(null, { input_tokens: 3, output_tokens: 0 }), { output_tokens: 12 });
+  assert.deepEqual(plain(merged), { input_tokens: 3, output_tokens: 12 });
+});
+
+test('OpenAI-style usage from an Anthropic-compatible shim yields exact context usage', async function () {
+  const chunks = [
+    sse('message_start', { type: 'message_start', message: { model: 'fixture-model', usage: { prompt_tokens: 100, completion_tokens: 0, prompt_cache_hit_tokens: 40 } } }),
+    sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+    sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'OK' } }),
+    sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { completion_tokens: 12 } }),
+    sse('message_stop', { type: 'message_stop' })
+  ];
+  const result = await runBridge(function () { return Promise.resolve(responseFrom(chunks)); });
+  const ctx = lastCtx(result.env);
+  assert.ok(ctx, 'ctx:api emitted');
+  assert.equal(ctx.estimated, false);
+  assert.equal(ctx.used, 100);
+  assert.equal(ctx.input, 60);
+  assert.equal(ctx.cacheRead, 40);
+  assert.equal(ctx.usageScope, 'current-request-usage');
+  // 透传给官方的 message_delta.usage 同一口径
+  const delta = result.events.find(function (e) { return e.type === 'message_delta'; });
+  assert.equal(delta.usage.input_tokens, 60);
+  assert.equal(delta.usage.cache_read_input_tokens, 40);
+  assert.equal(delta.usage.output_tokens, 12);
+});
+
+test('usage that only arrives on message_stop is still treated as exact', async function () {
+  const chunks = [
+    sse('message_start', { type: 'message_start', message: { model: 'fixture-model' } }),
+    sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+    sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'OK' } }),
+    sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' } }),
+    sse('message_stop', { type: 'message_stop', usage: { input_tokens: 55, output_tokens: 9 } })
+  ];
+  const result = await runBridge(function () { return Promise.resolve(responseFrom(chunks)); });
+  const ctx = lastCtx(result.env);
+  assert.equal(ctx.estimated, false);
+  assert.equal(ctx.used, 55);
+});
+
+test('user abort after upstream message_start still flushes exact ctx usage', async function () {
+  const controller = new AbortController();
+  const result = await runBridge(function (url, init) {
+    const body = new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode(sse('message_start', {
+          type: 'message_start', message: { model: 'fixture-model', usage: { input_tokens: 77, output_tokens: 0 } }
+        })));
+        init.signal.addEventListener('abort', function () {
+          c.error(new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+      }
+    });
+    return Promise.resolve(new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }));
+  }, { signal: controller.signal, reader: true });
+  await result.reader.read();
+  // 等上游 message_start 被桥接消费（微任务链），再打断
+  await new Promise(function (resolve) { setTimeout(resolve, 30); });
+  controller.abort();
+  while (true) {
+    const part = await result.reader.read();
+    if (part.done) break;
+  }
+  assert.equal(activity(result.env, 'stopped'), true);
+  const ctx = lastCtx(result.env);
+  assert.ok(ctx, 'ctx:api flushed on abort');
+  assert.equal(ctx.estimated, false);
+  assert.equal(ctx.used, 77);
+});

@@ -366,6 +366,54 @@ var DemoBridge = {
     return 'event: ' + type + '\ndata: ' + JSON.stringify(obj) + '\n\n';
   },
 
+  /* ---------- usage 归一 ----------
+   * Anthropic 协议：input_tokens 是未命中缓存的输入，cache_read/creation 是
+   * 缓存部分，三者相加才是本次请求的上下文占用。不少 Anthropic 兼容层
+   * （OpenAI 风格转写）仍透出 prompt_tokens / completion_tokens，而且
+   * prompt_tokens 已含缓存命中部分——直接当 input_tokens 再加上
+   * prompt_cache_hit_tokens 会把命中部分算两遍。这里统一换算成 Anthropic 口径：
+   * input_tokens = prompt_tokens - 命中，cache_read = 命中。
+   * 没有命中字段时 input_tokens = prompt_tokens。 */
+  USAGE_KEYS: ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'],
+  CACHE_HIT_ALIASES: ['cache_read_input_tokens', 'prompt_cache_hit_tokens', 'cached_tokens'],
+  normalizeUsage: function (u) {
+    var out = null;
+    function put(key, value) {
+      if (typeof value !== 'number' || !isFinite(value) || value < 0) return;
+      out = out || {};
+      out[key] = value;
+    }
+    if (!u || typeof u !== 'object') return out;
+    var prompt = typeof u.prompt_tokens === 'number' ? u.prompt_tokens
+      : (typeof u.input_tokens === 'number' ? u.input_tokens : null);
+    var hit = 0, hitKey = '';
+    for (var i = 0; i < this.CACHE_HIT_ALIASES.length; i++) {
+      if (typeof u[this.CACHE_HIT_ALIASES[i]] === 'number') { hit = u[hitKey = this.CACHE_HIT_ALIASES[i]]; break; }
+    }
+    if (prompt != null) {
+      // OpenAI 口径（prompt_tokens 含命中）才扣减；Anthropic 的 input_tokens 本身就不含
+      var inclusive = typeof u.prompt_tokens === 'number' && hitKey && hitKey !== 'cache_read_input_tokens';
+      put('input_tokens', inclusive ? Math.max(0, prompt - hit) : prompt);
+    }
+    put('output_tokens', typeof u.output_tokens === 'number' ? u.output_tokens : u.completion_tokens);
+    put('cache_creation_input_tokens', u.cache_creation_input_tokens);
+    // 只有端点真的给了命中字段才写入，避免凭空造出 0 让空 usage 变成「有值」
+    if (u.cache_read_input_tokens != null) put('cache_read_input_tokens', u.cache_read_input_tokens);
+    else if (hitKey) put('cache_read_input_tokens', hit);
+    return out;
+  },
+  // 按字段合并到 target：0 不覆盖已有值，正值以较大者为准（协议内累计量单调）
+  mergeUsage: function (target, u) {
+    var norm = this.normalizeUsage(u);
+    if (!norm) return target;
+    target = target || {};
+    for (var i = 0; i < this.USAGE_KEYS.length; i++) {
+      var k = this.USAGE_KEYS[i];
+      if (typeof norm[k] === 'number' && norm[k] > (Number(target[k]) || 0)) target[k] = norm[k];
+    }
+    return target;
+  },
+
   // 通用 SSE 读取器：逐事件回调；返回累积的块/usage/stop_reason。
   // 兼容 LF / CRLF / CR、多行 data:、无空行结尾的 EOF 残事件；阻塞和中止
   // 都会向调用方抛出，由主流程统一转成 error 事件并关闭流。
@@ -1169,9 +1217,10 @@ var DemoBridge = {
       var nextIdx = function () { return idx++; };
       var usage = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
       var addUsage = function (u) {
-        if (!u) return;
-        ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'].forEach(function (k) {
-          if (typeof u[k] === 'number') usage[k] += u[k];
+        var norm = self.normalizeUsage(u);
+        if (!norm) return;
+        self.USAGE_KEYS.forEach(function (k) {
+          if (typeof norm[k] === 'number') usage[k] += norm[k];
         });
       };
       var wantTitle = !!(body.title && body.title.enabled);
@@ -1199,6 +1248,7 @@ var DemoBridge = {
         }
       }
       var roundSawDelta = false;
+      var roundSawStart = false;
       try {
         if (ac.signal.aborted) throw self.abortError();
         push(self.sseEvent('message_start', {
@@ -1297,6 +1347,13 @@ var DemoBridge = {
           var exact = !forceEstimate && exactUsed > 0;
           var used = exact ? exactUsed : estTotal;
           var estimated = !exact;
+          // 最终轮仍拿不到 input usage 时留一条诊断：端点到底回了什么形状的 usage
+          // （控制台可见），便于判断是端点没回、还是协议字段不标准需要再补映射
+          if (estimated && !forceEstimate) {
+            console.log('[DCP] ctx usage: no input usage from endpoint, falling back to estimate', {
+              round: toolRoundIndex, usage: roundUsage || null
+            });
+          }
           if (used > 0) {
             DCP.emit('ctx:api', eventMeta({
               used: used,
@@ -1343,30 +1400,34 @@ var DemoBridge = {
           // usage 合并：Anthropic 系把 input 类放在 message_start.message.usage、
           // output 放在 message_delta.usage，很多第三方端点只给其中一个——
           // 以前只读 message_delta，遇到「只在 message_start 给 input_tokens」
-          // 的端点就算出 used=0，圆圈永远显示 0%。这里按字段合并，0 不覆盖已有值
-          var mergeUsage = function (u) {
-            if (!u) return;
-            roundUsage = roundUsage || {};
-            ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'].forEach(function (k) {
-              if (typeof u[k] === 'number' && (roundUsage[k] == null || u[k] > 0)) roundUsage[k] = u[k];
-            });
-          };
+          // 的端点就算出 used=0，圆圈永远显示 0%。这里按字段合并，0 不覆盖已有值。
+          // 另外任何事件上挂的 usage 都收（StepFun 在 delta 上带累计
+          // output_tokens；个别端点到 message_stop 才给 usage），OpenAI 风格
+          // 字段由 normalizeUsage 换算
+          var mergeUsage = function (u) { roundUsage = self.mergeUsage(roundUsage, u); };
           roundSawDelta = false;
+          // 本轮是否已收到 message_start：异常收口时只有它到了才有精确 input usage 可发
+          roundSawStart = false;
           await self.pump(resp.body, function (j) {
             if (j.type === 'message_start' && j.message && j.message.model) respModel = j.message.model;
             if (j.type === 'message_start') {
+              roundSawStart = true;
               tps.roundStart = performance.now();
               tps.liveTokens = 0; tps.liveAuth = 0; tps.liveTrusted = false;
             }
             if (j.type === 'message_start' && j.message) mergeUsage(j.message.usage);
+            if (j.usage) mergeUsage(j.usage);
             // 实时 token 数：端点在 delta 上带了累计 usage.output_tokens 就直接用。
             // message_start 里那个 0/1 是 Anthropic 协议的占位值，不算；逐 delta
             // 的值要亲眼见过它递增一次才采信（防某个端点每个 delta 都回同一个
             // 占位数）；message_delta 回的按协议就是这一轮的完整输出量
-            if (j.type !== 'message_start' && j.usage && Number(j.usage.output_tokens) > 0) {
-              var uOut = Number(j.usage.output_tokens);
-              if (j.type === 'message_delta' || (uOut > tps.liveAuth && tps.liveAuth > 0)) tps.liveTrusted = true;
-              if (uOut > tps.liveAuth) tps.liveAuth = uOut;
+            if (j.type !== 'message_start' && j.usage) {
+              var uNorm = self.normalizeUsage(j.usage);
+              var uOut = uNorm ? (Number(uNorm.output_tokens) || 0) : 0;
+              if (uOut > 0) {
+                if (j.type === 'message_delta' || (uOut > tps.liveAuth && tps.liveAuth > 0)) tps.liveTrusted = true;
+                if (uOut > tps.liveAuth) tps.liveAuth = uOut;
+              }
             }
             if (j.type === 'content_block_start') {
               var cb = j.content_block || {};
@@ -1417,7 +1478,7 @@ var DemoBridge = {
                 throw new Error('模型响应缺少有效的 stop_reason');
               }
               roundSawDelta = true;
-              mergeUsage(j.usage);
+              // usage 已在回调顶部统一合并（任何事件上的 j.usage）
               if (j.delta && j.delta.stop_reason) roundStop = j.delta.stop_reason;
               tpsEmit();
             }
@@ -1495,7 +1556,22 @@ var DemoBridge = {
         push(self.sseEvent('message_stop', { type: 'message_stop' }));
         finalize('done', 'done', sr, false);
       } catch (e) {
+        // 用户停止 / 断流 / 端点报错：正常收尾那次的 emitCtxUsage(false) 不会
+        // 执行，环会停在上一工具轮留下的「估算」快照（2026-12-01 实测）。本轮
+        // message_start 已给出精确 input usage 时照样按精确值收口——当前上下文
+        // 就是本次请求的输入，与正常收尾同一口径。只有本轮真正开始过才发：
+        // 连接在 message_start 之前就断时 roundUsage 为空，没有精确值可发
+        var flushCtx = function () {
+          if (!roundSawStart || typeof emitCtxUsage !== 'function' || !roundUsage) return;
+          var exact = (Number(roundUsage.input_tokens) || 0) +
+            (Number(roundUsage.cache_read_input_tokens) || 0) +
+            (Number(roundUsage.cache_creation_input_tokens) || 0);
+          if (exact > 0) {
+            try { emitCtxUsage(false); } catch (ce) { console.warn('[DCP] flush ctx usage failed', ce); }
+          }
+        };
         if (Utils.isAbortError(e)) {
+          flushCtx();
           finalize('stopped', 'stopped', null, true);
           return;
         }
@@ -1505,6 +1581,7 @@ var DemoBridge = {
         if (kept) {
           console.warn('[DCP] stream interrupted; marked partial answer as max_tokens for continuation', e);
         }
+        flushCtx();
         finalize('error', kept ? 'done' : 'error', kept ? 'max_tokens' : null, true);
       }
     })().catch(function (e) {

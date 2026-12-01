@@ -910,3 +910,122 @@ test('code download uses bilingual copy labels and safe extension lookup', funct
   env.DCP.qsa = (selector, root) => selector === 'button' && root === banner ? [copy] : [];
   assert.equal(module.copyButton(banner), copy);
 });
+
+/* ---------- 发送区锚点：占用环 / 速率读数的位置 ---------- */
+
+function fakeToolbar(env) {
+  // 官方结构（2026-12-01）：bar > [左组（设置/深度思考/智能搜索）] [spacer] [右组 > [麦克风] [附件] [发送包裹层 > 发送按钮]]
+  // 左右两组都可能带 flex:1，把控件插在 bar 直接子级会落到整行正中
+  const bar = new FakeElement('div', env.doc);
+  const left = new FakeElement('div', env.doc);
+  left.appendChild(new FakeElement('button', env.doc));
+  const spacer = new FakeElement('div', env.doc);
+  const right = new FakeElement('div', env.doc);
+  const mic = new FakeElement('div', env.doc);
+  mic.appendChild(new FakeElement('button', env.doc));
+  const attach = new FakeElement('div', env.doc);
+  attach.appendChild(new FakeElement('button', env.doc));
+  const sendWrap = new FakeElement('div', env.doc);
+  const send = new FakeElement('button', env.doc);
+  send.setAttribute('data-dcp-send', '');
+  sendWrap.appendChild(send);
+  [mic, attach, sendWrap].forEach((el) => right.appendChild(el));
+  [left, spacer, right].forEach((el) => bar.appendChild(el));
+  return { bar, left, spacer, right, mic, attach, sendWrap, send };
+}
+
+test('sendAnchor resolves to the send button wrapper inside the right-side button group', function () {
+  const env = makeEnv();
+  env.load('src/modules/toolbar.js');
+  const toolbar = env.DCP.modules.toolbar;
+  env.DCP.SEL.sendButton = '[data-dcp-send]';
+
+  const t = fakeToolbar(env);
+  let anchor = toolbar.sendAnchor(t.bar);
+  assert.equal(anchor.parent, t.right);
+  assert.equal(anchor.ref, t.sendWrap);
+
+  // 发送按钮的包裹层是 bar 的直接子级且里面只有它：进包裹层、紧贴按钮
+  const bar2 = new FakeElement('div', env.doc);
+  const left2 = new FakeElement('div', env.doc);
+  left2.appendChild(new FakeElement('button', env.doc));
+  const sendWrap2 = new FakeElement('div', env.doc);
+  const send2 = new FakeElement('button', env.doc);
+  send2.setAttribute('data-dcp-send', '');
+  sendWrap2.appendChild(send2);
+  bar2.appendChild(left2);
+  bar2.appendChild(sendWrap2);
+  anchor = toolbar.sendAnchor(bar2);
+  assert.equal(anchor.parent, sendWrap2);
+  assert.equal(anchor.ref, send2);
+
+  // 发送按钮本身就是 bar 的直接子级：留在 bar 内、它之前
+  const bar3 = new FakeElement('div', env.doc);
+  const send3 = new FakeElement('button', env.doc);
+  send3.setAttribute('data-dcp-send', '');
+  bar3.appendChild(send3);
+  anchor = toolbar.sendAnchor(bar3);
+  assert.equal(anchor.parent, bar3);
+  assert.equal(anchor.ref, send3);
+
+  // 找不到发送按钮：返回 null 由调用方兜底
+  assert.equal(toolbar.sendAnchor(new FakeElement('div', env.doc)), null);
+});
+
+test('ctxRing and tpsMeter land next to the send button, not in the middle of the toolbar', function () {
+  const env = makeEnv();
+  env.load('src/modules/toolbar.js');
+  env.load('src/modules/ctxring.js');
+  env.load('src/modules/tpsmeter.js');
+  env.DCP.SEL.sendButton = '[data-dcp-send]';
+  const t = fakeToolbar(env);
+  env.doc.body.appendChild(t.bar);
+  env.DCP.modules.toolbar.find = () => t.bar;
+  const findById = (root, id) => {
+    let found = null;
+    const visit = (node) => {
+      if (found) return;
+      if (node.id === id || node.getAttribute('id') === id) { found = node; return; }
+      for (const child of node.children) visit(child);
+    };
+    visit(root);
+    return found;
+  };
+  env.doc.getElementById = (id) => findById(env.doc.body, id);
+
+  const ring = env.DCP.modules.ctxRing.inject();
+  assert.equal(ring.parentElement, t.right);
+  assert.equal(t.right.children.indexOf(ring) + 1, t.right.children.indexOf(t.sendWrap));
+
+  const meter = env.DCP.modules.tpsMeter.inject();
+  assert.equal(meter.parentElement, t.right);
+  assert.equal(t.right.children.indexOf(meter) + 1, t.right.children.indexOf(ring));
+  assert.deepEqual(Array.from(t.right.children, (el) => (el === t.mic ? 'mic' : el === t.attach ? 'attach' : el === meter ? 'tps' : el === ring ? 'ring' : 'send')),
+    ['mic', 'attach', 'tps', 'ring', 'send']);
+  assert.equal(t.bar.children.length, 3, 'bar 的直接子级不被插入自定义控件');
+});
+
+test('ctxRing accepts exact usage by request epoch alone, not by SessionRuntime id agreement', function () {
+  const env = makeEnv();
+  env.load('src/modules/toolbar.js');
+  env.load('src/modules/ctxring.js');
+  env.DCP.config.sessions = () => ({});
+  env.DCP.config.saveSessions = () => {};
+  env.context.Utils.throttle = (fn) => fn;
+  env.doc.getElementById = () => null;
+  env.DCP.modules.sessionRuntime = { currentSessionId: () => 'runtime-sid' };
+  let current = true;
+  env.DCP.modules.demoSearch = { isRequestCurrent: () => current };
+  env.DCP.modules.ctxRing.init();
+
+  // 事件 sessionId 与 SessionRuntime 当前 id 不一致（两者来自不同时刻的解析），
+  // 但请求纪元仍有效 → 必须上屏，否则环停在上一轮工具轮的「估算」快照
+  env.DCP.emit('ctx:api', { used: 123, input: 100, cacheRead: 23, sessionId: 'request-sid', requestId: 'r1', estimated: false });
+  assert.equal(env.DCP.modules.ctxRing._data.used, 123);
+  assert.equal(env.DCP.modules.ctxRing._data.estimated, false);
+
+  // 请求纪元失效（用户已切会话）→ 整条丢弃
+  current = false;
+  env.DCP.emit('ctx:api', { used: 456, sessionId: 'request-sid', requestId: 'r1', estimated: false });
+  assert.equal(env.DCP.modules.ctxRing._data.used, 123);
+});
