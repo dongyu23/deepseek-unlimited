@@ -6,9 +6,7 @@
  *   - BroadcastChannel（不可用时 localStorage/storage）在标签间同步生成中 /
  *     完成 / 停止 / 已读；
  *   - 侧栏行右侧显示转圈或蓝点；
- *   - sessionStorage 记住当前会话，刷新后只恢复一次；
- *   - 后台标签正开着同一条会话时，远端完成后等 IDB 落盘，再自动重载一次
- *     并回到原会话。
+ *   - 当前会话只认 SessionRuntime 的官方确认事件，不自动重载、不合成点击恢复。
  *
  * 广播里没有消息正文，也没有 API Key。
  * ============================================================ */
@@ -16,10 +14,8 @@ var SessionSync = {
   CHANNEL: 'dcp-session-sync-v1',
   LS_KEY: 'dcp_session_sync_bus_v1',
   TAB_KEY: 'dcp_sync_tab_id',
-  ACTIVE_KEY: 'dcp_sync_active_sid',
   HEARTBEAT_MS: 5000,
   STALE_MS: 60000,
-  RESTORE_GRACE_MS: 1200,
   // 原生响应旁路读取不能无限占用 clone reader；空闲和总时长都有 deadline。
   NATIVE_IDLE_TIMEOUT_MS: 45000,
   NATIVE_OBSERVER_TIMEOUT_MS: 120000,
@@ -43,16 +39,47 @@ var SessionSync = {
   _lastInteractionAt: Date.now(),
   _remoteInteraction: Object.create(null),
   _seenBlur: false,
-  _pendingRestore: null,
-  _restoreStarted: false,
-  _restoreTimer: null,
-  _reloadScheduled: Object.create(null),
-  _reloadTimers: Object.create(null),
   _nativeRequests: Object.create(null),
   _styleInjected: false,
+  _unsubscribers: [],
+  _eventsBound: false,
+  _configOff: null,
 
   enabled: function () {
     return DCP.config.get('demoSessionSync') !== false;
+  },
+
+  listen: function (name, fn) {
+    var off = DCP.on(name, fn);
+    if (typeof off === 'function') {
+      this._unsubscribers.push(off);
+    } else if (typeof DCP.off === 'function') {
+      this._unsubscribers.push(function () { DCP.off(name, fn); });
+    }
+  },
+
+  unsubscribe: function () {
+    this._unsubscribers.splice(0).forEach(function (off) {
+      try { off(); } catch (e) {}
+    });
+    this._eventsBound = false;
+  },
+
+  bindEvents: function () {
+    if (this._eventsBound) return;
+    this._eventsBound = true;
+    var self = this;
+    this.listen('session:activity', function (p) { self.onActivity(p); });
+    this.listen('session:change', function (e) {
+      if (!e || !Object.prototype.hasOwnProperty.call(e, 'sessionId')) return;
+      self._activeSid = e.sessionId || null;
+      self.renderRows();
+    });
+    this.listen('session:leave', function (e) {
+      if (!e || !Object.prototype.hasOwnProperty.call(e, 'sessionId')) return;
+      self._activeSid = e.sessionId || null;
+      self.renderRows();
+    });
   },
 
   pageWin: function () {
@@ -133,7 +160,6 @@ var SessionSync = {
         if (sid && self.isBackground()) self._done[sid] = self._done[sid] || { at: msg.at };
       });
       this.renderRows();
-      this.tryRestore();
       return;
     }
     if (msg.type === 'activity') {
@@ -156,7 +182,6 @@ var SessionSync = {
     if (msg.type === 'bye') {
       this.removeTab(msg.tabId);
       this.renderRows();
-      this.tryRestore();
     }
   },
 
@@ -227,10 +252,6 @@ var SessionSync = {
     // 完成后把最新标题/排序摘要发给其它标签；IDB 落盘可能比事件晚一拍。
     if (state === 'done' && sid) {
       setTimeout(function () { self.publishSummary(sid); }, 900);
-      if (!local) this.scheduleReload(sid);
-      this.tryRestore();
-    } else if (!local && (state === 'stopped' || state === 'error')) {
-      this.tryRestore();
     }
   },
 
@@ -256,7 +277,7 @@ var SessionSync = {
       if (g.tabId === self._tabId) { g.lastSeen = now; return; }
       if (now - (g.lastSeen || 0) > self.STALE_MS) { delete self._generating[key]; changed = true; }
     });
-    if (changed) { this.renderRows(); this.tryRestore(); }
+    if (changed) this.renderRows();
   },
 
   /* ---------- 官方端点请求跟踪（桥接请求由 demobridge 直接发事件） ---------- */
@@ -542,47 +563,7 @@ var SessionSync = {
     return s || DCP.t('新对话');
   },
 
-  /* ---------- 刷新恢复与后台正文同步 ---------- */
-  hasUnfinished: function (session) {
-    var search = DCP.modules && DCP.modules.demoSearch;
-    if (!session || !search || typeof search.chain !== 'function') return false;
-    return search.chain(session).some(function (m) {
-      return m && m.role === 'assistant' && (m.status === 'pending' || m.status === 'streaming');
-    });
-  },
-
-  tryRestore: function () {
-    if (!this._enabled || this._restoreStarted || !this._pendingRestore) return;
-    var sid = this._pendingRestore;
-    if (this.generatingForSid(sid).length) return;
-    if (this._restoreTimer) return;
-    var self = this;
-    this._restoreTimer = setTimeout(async function () {
-      self._restoreTimer = null;
-      if (!self._enabled || self._restoreStarted || self._pendingRestore !== sid) return;
-      if (self.generatingForSid(sid).length) return;
-      var search = DCP.modules && DCP.modules.demoSearch;
-      var session = search && typeof search.readSession === 'function' ? await search.readSession(sid) : null;
-      if (!session) { self._pendingRestore = null; return; }
-      // 没有其它标签报告生成时，pending/streaming 是刷新留下的旧状态，可以打开；
-      // 有远端生成中则继续等，避免官网加载器把它误改成 stopped。
-      if (self.hasUnfinished(session) && Date.now() - (self._bootAt || 0) < self.RESTORE_GRACE_MS) {
-        self._restoreTimer = setTimeout(function () { self.tryRestore(); }, self.RESTORE_GRACE_MS);
-        return;
-      }
-      await self.openSessionById(sid);
-      if (!self._restoreStarted && self._pendingRestore === sid) {
-        self._restoreAttempts = (self._restoreAttempts || 0) + 1;
-        if (self._restoreAttempts < 6) {
-          self._restoreTimer = setTimeout(function () { self.tryRestore(); }, 300);
-        } else {
-          self._pendingRestore = null;
-          self._restoreStarted = true;
-        }
-      }
-    }, 120);
-  },
-
+  /* ---------- 显式导航：只供搜索/用户操作调用，不做自动恢复 ---------- */
   openSessionById: async function (sid) {
     var SEL = DCP.SEL || {}, self = this;
     var rows = await Utils.waitFor(function () {
@@ -613,12 +594,11 @@ var SessionSync = {
     Utils.realClick(hit.row);
     var opened = await Utils.waitFor(function () {
       var active = document.querySelector(SEL.sidebarItemActive);
-      return active && (active.__dcpSessionId || active.getAttribute('data-dcp-session-id')) === sid;
+      if (active && (active.__dcpSessionId || active.getAttribute('data-dcp-session-id')) === sid) return true;
+      var runtime = DCP.modules && DCP.modules.sessionRuntime;
+      return !!(runtime && typeof runtime.currentSessionId === 'function' && runtime.currentSessionId() === sid);
     }, 2000, 100);
-    if (!opened) return false;
-    this._restoreStarted = true;
-    this._pendingRestore = null;
-    return true;
+    return !!opened;
   },
 
   isBackground: function () {
@@ -634,70 +614,6 @@ var SessionSync = {
     return newest > this._lastInteractionAt + 500;
   },
 
-  scheduleReload: function (sid) {
-    if (!sid || sid !== this._activeSid || this._reloadScheduled[sid]) return;
-    if (!this.isBackground()) return;
-    if (this.localGenerating() || this.generatingForSid(sid).length) return;
-    var ta = document.querySelector((DCP.SEL || {}).textarea || 'textarea');
-    if (ta && String(ta.value || '').trim()) return;
-    var self = this;
-    this._reloadScheduled[sid] = true;
-    var timer = setTimeout(async function () {
-      var reloading = false;
-      try {
-        var ok = await self.waitForSessionSettled(sid, 5000);
-        if (!ok) return;
-        if (self._activeSid !== sid || self.localGenerating() || self.generatingForSid(sid).length) return;
-        if (!self.isBackground()) return;
-        var ta2 = document.querySelector((DCP.SEL || {}).textarea || 'textarea');
-        if (ta2 && String(ta2.value || '').trim()) return;
-        try { self.pageWin().sessionStorage.setItem(self.ACTIVE_KEY, sid); } catch (e) {}
-        reloading = true;
-        location.reload();
-      } finally {
-        // 已发起重载时保留标记到页面卸载，防止重复完成事件再排一次。
-        if (!reloading) {
-          delete self._reloadScheduled[sid];
-          delete self._reloadTimers[sid];
-        }
-      }
-    }, 500);
-    this._reloadTimers[sid] = timer;
-  },
-
-  waitForSessionSettled: function (sid, timeout) {
-    var self = this, start = Date.now();
-    return new Promise(function (resolve) {
-      (async function tick() {
-        var search = DCP.modules && DCP.modules.demoSearch;
-        var session = search && typeof search.readSession === 'function' ? await search.readSession(sid) : null;
-        if (session) {
-          var chain = search.chain(session);
-          var last = chain.slice().reverse().find(function (m) { return m && m.role === 'assistant'; });
-          if (last && last.status === 'done') return resolve(true);
-        }
-        if (Date.now() - start >= timeout) return resolve(false);
-        setTimeout(tick, 250);
-      })();
-    });
-  },
-
-  readActiveSid: function () {
-    try { return this.pageWin().sessionStorage.getItem(this.ACTIVE_KEY) || ''; } catch (e) { return ''; }
-  },
-
-  restoreOnce: function () {
-    if (this._restoreStarted || this._pendingRestore) return;
-    var sid = this._bootActiveSid || this.readActiveSid();
-    this._bootActiveSid = '';
-    if (!sid) return;
-    // 先消费标记：无论恢复成功与否，本次加载只尝试一次。
-    try { this.pageWin().sessionStorage.removeItem(this.ACTIVE_KEY); } catch (e) {}
-    this._pendingRestore = sid;
-    this._restoreAttempts = 0;
-    this.tryRestore();
-  },
-
   bye: function () {
     if (!this._enabled) return;
     this.send({ type: 'bye' });
@@ -710,7 +626,6 @@ var SessionSync = {
       if (!this.enabled()) return;
       this._enabled = true;
       this._booted = true;
-      this._bootAt = Date.now();
       this.injectStyle();
       this.connect();
       this.bindDom();
@@ -720,7 +635,6 @@ var SessionSync = {
       }
       this.refreshRows();
       this.send({ type: 'hello', activeSid: this._activeSid });
-      this.restoreOnce();
       this._heartbeat = setInterval(function () {
         if (!this._enabled) return;
         this.expireStale();
@@ -732,6 +646,7 @@ var SessionSync = {
 
   disable: function () {
     this._enabled = false;
+    this.unsubscribe();
     this.disconnect();
     if (this._observer) { try { this._observer.disconnect(); } catch (e) {} this._observer = null; }
     if (this._onRowClick) { document.removeEventListener('click', this._onRowClick, true); this._onRowClick = null; }
@@ -748,13 +663,7 @@ var SessionSync = {
     }
     if (this._rowTimer) { clearTimeout(this._rowTimer); this._rowTimer = null; }
     if (this._heartbeat) { clearInterval(this._heartbeat); this._heartbeat = null; }
-    if (this._restoreTimer) { clearTimeout(this._restoreTimer); this._restoreTimer = null; }
     var self = this;
-    Object.keys(this._reloadTimers).forEach(function (sid) {
-      clearTimeout(self._reloadTimers[sid]);
-      delete self._reloadTimers[sid];
-      delete self._reloadScheduled[sid];
-    });
     Object.keys(this._nativeRequests).forEach(function (id) {
       var search = DCP.modules && DCP.modules.demoSearch;
       if (search && typeof search.finishRequest === 'function') search.finishRequest(id);
@@ -763,8 +672,6 @@ var SessionSync = {
     this._generating = Object.create(null);
     this._done = Object.create(null);
     this._remoteInteraction = Object.create(null);
-    this._reloadScheduled = Object.create(null);
-    this._reloadTimers = Object.create(null);
     this._nativeRequests = Object.create(null);
     var SEL = DCP.SEL || {};
     var rows = SEL.sidebarItem ? document.querySelectorAll(SEL.sidebarItem) : [];
@@ -776,28 +683,20 @@ var SessionSync = {
 
   init: function () {
     var self = this;
-    // ctxRing 的首次 syncSession 可能先发出 null 并清掉存储；在监听事件之前
-    // 先把本次加载要恢复的会话 ID 捕获下来。
-    this._bootActiveSid = this.readActiveSid();
+    this.bindEvents();
     Utils.onReady(function () { self.bootOnce(); });
-    DCP.on('session:activity', function (p) { self.onActivity(p); });
-    DCP.on('session:change', function (e) {
-      self._activeSid = (e && e.sessionId) || null;
-      try {
-        if (self._activeSid) self.pageWin().sessionStorage.setItem(self.ACTIVE_KEY, self._activeSid);
-        else self.pageWin().sessionStorage.removeItem(self.ACTIVE_KEY);
-      } catch (err) {}
-      self.renderRows();
-    });
-    DCP.on('cfg:change', function (e) {
-      if (!e || e.path !== 'demoSessionSync') return;
-      if (e.value === false) self.disable();
-      else if (!self._enabled) {
-        // 配置里重新打开：复用已有事件订阅，只重建通信与 DOM 观察器。
-        self._bootPromise = null;
-        self.bootOnce();
-      }
-    });
+    if (!this._configOff) {
+      this._configOff = DCP.on('cfg:change', function (e) {
+        if (!e || e.path !== 'demoSessionSync') return;
+        if (e.value === false) self.disable();
+        else if (!self._enabled) {
+          // 配置里重新打开：重建通信与 DOM 观察器，并恢复规范会话事件订阅。
+          self._bootPromise = null;
+          self.bindEvents();
+          self.bootOnce();
+        }
+      });
+    }
   }
 };
 DCP.modules.sessionSync = SessionSync;

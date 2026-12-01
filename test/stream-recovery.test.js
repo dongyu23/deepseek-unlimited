@@ -77,7 +77,11 @@ function makeContext() {
     },
     emit: function (name, payload) { events.push({ name: name, payload: payload }); },
     on: function () {},
-    t: function (text) { return text; }
+    t: function (text, vars) {
+      return String(text).replace(/\{(\w+)\}/g, function (match, key) {
+        return vars && vars[key] != null ? String(vars[key]) : match;
+      });
+    }
   };
   const context = vm.createContext({
     DCP: DCP,
@@ -214,6 +218,109 @@ function completeChunks(stopReason = 'end_turn') {
   ]);
 }
 
+function thinkingThenTextChunks() {
+  return [
+    sse('message_start', { type: 'message_start', message: { model: 'fixture-model', usage: { input_tokens: 3, output_tokens: 0 } } }),
+    sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }),
+    sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '内部推理' } }),
+    sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    sse('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }),
+    sse('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'OK' } }),
+    sse('content_block_stop', { type: 'content_block_stop', index: 1 }),
+    sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 4 } }),
+    sse('message_stop', { type: 'message_stop' })
+  ];
+}
+
+test('buildOutbound keeps read_url but never adds web_search when official search is off', function () {
+  const env = makeContext();
+  load(env.context, 'src/modules/demobridge.js');
+  const bridge = env.DCP.modules.demoBridge;
+  const out = bridge.buildOutbound({
+    model: 'fixture-model',
+    messages: [{ role: 'user', content: '读取这个链接 https://example.com' }],
+    tools: [{ name: 'deepseek_read_url' }]
+  }, {});
+  assert.deepEqual(Array.from(out.body.tools, function (tool) { return tool.name; }), ['read_url']);
+  assert.doesNotMatch(out.body.system, /web_search/);
+  assert.match(out.body.system, /不要主动搜索/);
+});
+
+test('buildOutbound adds both bridge tools only when official search is on', function () {
+  const env = makeContext();
+  load(env.context, 'src/modules/demobridge.js');
+  const bridge = env.DCP.modules.demoBridge;
+  const out = bridge.buildOutbound({
+    model: 'fixture-model',
+    messages: [{ role: 'user', content: '搜索今天的新闻' }],
+    tools: [{ name: 'deepseek_read_url' }, { name: 'deepseek_web_search' }]
+  }, {});
+  assert.deepEqual(Array.from(out.body.tools, function (tool) { return tool.name; }), ['web_search', 'read_url']);
+  assert.match(out.body.system, /web_search/);
+  assert.match(out.body.system, /read_url/);
+});
+
+test('buildOutbound omits tools and tool instructions when the official request has none', function () {
+  const env = makeContext();
+  load(env.context, 'src/modules/demobridge.js');
+  const bridge = env.DCP.modules.demoBridge;
+  const out = bridge.buildOutbound({
+    model: 'fixture-model',
+    messages: [{ role: 'user', content: '你好' }],
+    tools: []
+  }, {});
+  assert.equal(Object.prototype.hasOwnProperty.call(out.body, 'tools'), false);
+  assert.doesNotMatch(out.body.system, /web_search|read_url/);
+});
+
+test('buildOutbound preserves explicit disabled thinking from the official toggle', function () {
+  const env = makeContext();
+  load(env.context, 'src/modules/demobridge.js');
+  const bridge = env.DCP.modules.demoBridge;
+  const out = bridge.buildOutbound({
+    model: 'fixture-model',
+    messages: [{ role: 'user', content: '你好' }],
+    thinking: { type: 'disabled' }
+  }, {});
+  assert.deepEqual(JSON.parse(JSON.stringify(out.body.thinking)), { type: 'disabled' });
+});
+
+test('buildOutbound preserves enabled thinking and omits the field only when official omits it', function () {
+  const env = makeContext();
+  load(env.context, 'src/modules/demobridge.js');
+  const bridge = env.DCP.modules.demoBridge;
+  const enabled = bridge.buildOutbound({
+    model: 'fixture-model',
+    messages: [{ role: 'user', content: '你好' }],
+    thinking: { type: 'enabled' }
+  }, {});
+  assert.deepEqual(JSON.parse(JSON.stringify(enabled.body.thinking)), { type: 'enabled' });
+  const absent = bridge.buildOutbound({
+    model: 'fixture-model',
+    messages: [{ role: 'user', content: '你好' }]
+  }, {});
+  assert.equal(Object.prototype.hasOwnProperty.call(absent.body, 'thinking'), false);
+});
+
+test('bridge hides upstream thinking blocks when official thinking is disabled', async function () {
+  const result = await runBridge(function () {
+    return Promise.resolve(responseFrom(thinkingThenTextChunks()));
+  }, { body: Object.assign(requestBody(), { thinking: { type: 'disabled' } }) });
+  assert.equal(result.events.some(function (e) { return e.type === 'content_block_start' && e.content_block.type === 'thinking'; }), false);
+  assert.equal(result.events.some(function (e) { return e.type === 'content_block_delta' && e.delta.type === 'thinking_delta'; }), false);
+  assert.equal(result.events.some(function (e) { return e.type === 'content_block_delta' && e.delta.type === 'text_delta' && e.delta.text === 'OK'; }), true);
+  assert.equal(result.events.at(-1).type, 'message_stop');
+});
+
+test('bridge forwards upstream thinking blocks when official thinking is enabled', async function () {
+  const result = await runBridge(function () {
+    return Promise.resolve(responseFrom(thinkingThenTextChunks()));
+  }, { body: Object.assign(requestBody(), { thinking: { type: 'enabled' } }) });
+  assert.equal(result.events.some(function (e) { return e.type === 'content_block_start' && e.content_block.type === 'thinking'; }), true);
+  assert.equal(result.events.some(function (e) { return e.type === 'content_block_delta' && e.delta.type === 'thinking_delta'; }), true);
+  assert.equal(result.events.at(-1).type, 'message_stop');
+});
+
 function activity(env, state) {
   return env.events.some(function (e) { return e.name === 'session:activity' && e.payload.state === state; });
 }
@@ -227,7 +334,8 @@ test('partial text followed by clean EOF becomes max_tokens, not end_turn', asyn
   assert.equal(result.events[4].delta.stop_reason, 'max_tokens');
   assert.equal(activity(result.env, 'error'), true);
   assert.equal(activity(result.env, 'done'), false);
-  assert.deepEqual(result.toasts, ['连接中断，已保留生成内容，可点击继续生成']);
+  assert.equal(result.env.events.some(function (e) { return e.name === 'tps:idle' && e.payload.state === 'error'; }), true);
+  assert.deepEqual(result.toasts, ['连接中断：模型响应在完成前中断。已保留生成内容，可点击继续生成']);
 });
 
 test('truncated JSON after partial text becomes max_tokens', async function () {
@@ -244,6 +352,7 @@ test('explicit SSE error after partial text becomes max_tokens', async function 
   const result = await runBridge(function () { return Promise.resolve(responseFrom(chunks)); });
   assert.equal(result.events.at(-2).delta.stop_reason, 'max_tokens');
   assert.equal(result.events.some(function (e) { return e.type === 'error'; }), false);
+  assert.deepEqual(result.toasts, ['连接中断：upstream disconnected。已保留生成内容，可点击继续生成']);
 });
 
 test('network read rejection after partial text becomes max_tokens', async function () {
@@ -252,6 +361,7 @@ test('network read rejection after partial text becomes max_tokens', async funct
   });
   assert.equal(result.events.at(-2).delta.stop_reason, 'max_tokens');
   assert.equal(result.events.at(-1).type, 'message_stop');
+  assert.deepEqual(result.toasts, ['连接中断：socket reset。已保留生成内容，可点击继续生成']);
 });
 
 test('HTTP failure before visible content remains an error event', async function () {
@@ -266,7 +376,7 @@ test('HTTP failure before visible content remains an error event', async functio
   assert.equal(result.events[1].type, 'error');
   assert.match(result.events[1].error.message, /429/);
   assert.equal(activity(result.env, 'error'), true);
-  assert.deepEqual(result.toasts, []);
+  assert.deepEqual(result.toasts, ['连接中断：模型端点错误 429：rate limited']);
 });
 
 test('user abort stays stopped and does not synthesize max_tokens', async function () {

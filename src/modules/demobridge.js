@@ -178,9 +178,9 @@ var DemoBridge = {
     (messages || []).forEach(function (m) {
       if (!m || !Array.isArray(m.content)) return;
       m.content.forEach(function (block) {
-        if (!block || (block.type !== 'document' && block.type !== 'image')) return;
+        if (!block || (block.type !== 'document' && block.type !== 'image' && block.type !== 'file')) return;
         var src = block.source || {};
-        var id = src.type === 'file' ? (src.file_id || src.fileId) : '';
+        var id = src.file_id || src.fileId;
         if (!id) return;
         id = String(id);
         if (seen[id]) return;
@@ -191,7 +191,15 @@ var DemoBridge = {
     return ids;
   },
 
-  buildOutbound: function (body, origHeaders) {
+  attachmentError: function (name) {
+    var error = new Error('附件「' + String(name || '未命名文件') + '」的原始数据不可用，请移除后重新添加附件再发送。');
+    error.code = 'ATTACHMENT_BYTES_UNAVAILABLE';
+    return error;
+  },
+
+  buildOutbound: function (body, origHeaders, options) {
+    var self = this;
+    options = options || {};
     var messages = [];
     var reminder = '';
     (body.messages || []).forEach(function (m) {
@@ -214,33 +222,57 @@ var DemoBridge = {
       if (!Array.isArray(m.content)) return m;
       var changed = false;
       var blocks = m.content.map(function (c) {
+        if (!c) return c;
+        var src = c.source || {};
+        var fileId = src.file_id || src.fileId || '';
         // 图片：DeepSeek 的 file 引用 → base64 内联。第三方端点只认 url/base64
         // （StepFun 实测报 source.type must be url or base64），本地文件又拿不到
-        // 公网 URL，只能走 base64——上传时 demoapi 已把图像数据按 file_id 记下
-        if (c && c.type === 'image' && c.source && c.source.type === 'file') {
-          changed = true;
-          var ir = fileTexts[c.source.file_id];
-          // 纯文本模型：不白发 base64（一张图几 MB，token 白烧且多半被拒），
-          // 换成一行说明让对话能继续
+        // 公网 URL，只能走 base64——上传时 demoapi 已把图像数据按 file_id 记下。
+        if (c.type === 'image') {
+          var ir = fileId ? fileTexts[fileId] : null;
           if (!DCP.config.get('demoMultimodal')) {
-            return { type: 'text', text: '【图片：' + ((ir && ir.name) || c.source.file_id || 'image') + '，当前模型不支持图片输入，已忽略】' };
+            changed = true;
+            return { type: 'text', text: '【图片：' + ((ir && ir.name) || fileId || 'image') + '，当前模型不支持图片输入，已忽略】' };
           }
-          var du = ir && ir.dataUrl;
-          if (du && du.indexOf('base64,') !== -1) {
-            var mt = ir.mediaType || du.slice(5, du.indexOf(';'));
-            return { type: 'image', source: { type: 'base64', media_type: mt, data: du.slice(du.indexOf('base64,') + 7) } };
+          if (fileId) {
+            changed = true;
+            var du = ir && ir.dataUrl;
+            if (du && du.indexOf('base64,') !== -1) {
+              var mt = ir.mediaType || du.slice(5, du.indexOf(';'));
+              return { type: 'image', source: { type: 'base64', media_type: mt, data: du.slice(du.indexOf('base64,') + 7) } };
+            }
+            if (options.allowPendingAttachments) {
+              return { type: 'text', text: '【图片：' + ((ir && ir.name) || fileId || 'image') + '，图像数据尚未读取完成，请重试发送】' };
+            }
+            throw self.attachmentError((ir && ir.name) || fileId);
           }
-          return { type: 'text', text: '【图片：' + ((ir && ir.name) || c.source.file_id || 'image') + '，图像数据尚未读取完成，请重试发送】' };
+          if (src.type === 'base64') {
+            var data = String(src.data || '');
+            if (/^data:/i.test(data)) {
+              var comma = data.indexOf(',');
+              var mt = (data.slice(5, comma).match(/^([^;]+)/) || [])[1] || src.media_type || 'image/png';
+              return { type: 'image', source: { type: 'base64', media_type: mt, data: data.slice(comma + 1) } };
+            }
+            return { type: 'image', source: { type: 'base64', media_type: src.media_type || src.mediaType || 'image/png', data: data } };
+          }
+          throw self.attachmentError(c.name || c.title || 'image');
         }
-        if (!c || c.type !== 'document' || !c.source || c.source.type !== 'file') return c;
+        if (c.type !== 'document' && c.type !== 'file') return c;
+        if (!fileId) return c;
         changed = true;
-        var rec = fileTexts[c.source.file_id];
-        var nm = (rec && rec.name) || c.source.file_id || 'file';
-        if (rec && typeof rec.text === 'string') {
+        var rec = fileTexts[fileId];
+        var nm = (rec && rec.name) || fileId || 'file';
+        if (!rec) {
+          if (options.allowPendingAttachments) {
+            return { type: 'text', text: '【附件：' + nm + '，附件数据尚未读取完成，请重试发送】' };
+          }
+          throw self.attachmentError(nm);
+        }
+        if (typeof rec.text === 'string') {
           return { type: 'text', text: '【附件：' + nm + '】\n' + rec.text + (rec.truncated ? '\n（正文过长，已截断）' : '') };
         }
         return { type: 'text', text: '【附件：' + nm + '，当前模型无法读取该类型文件的内容，已忽略】' };
-      });
+      }, self);
       return changed ? Object.assign({}, m, { content: blocks }) : m;
     });
     var system = typeof body.system === 'string' ? body.system : '';
@@ -253,27 +285,29 @@ var DemoBridge = {
       var p = reminder.split(',');
       system += '\n\n当前时间：' + (p[0] || '') + ' ' + (p[1] || '') + '；语言：' + (p[4] || '中文') + '；平台：' + (p[3] || 'Web') + '。';
     }
-    // 工具规程：两个工具是**配合**使用的，必须把分工写明白。此前只点名两个
-    // 工具名、不说怎么配合，模型会在思维链里把 read_url 当成"文本提到但函数
-    // 列表里没有"的东西、从而整轮不调用它（2026-11-18 用户实测反馈）——工具
-    // 本身两种模式都声明了，缺的是这段指引
-    system += '\n\n你可以使用 web_search / read_url 工具获取实时信息，结果会以 tool_result 返回。' +
-      '需要最新或外部信息时必须调用工具，不要凭空回答。两个工具配合使用：先用 web_search 找到相关网页，' +
-      '需要核实细节（日期、数字、原文表述）时再用 read_url 读取其中网页全文。' +
-      'web_search 的参数没有固定搭配，请按当前任务自主选择、灵活组合。';
-    var searchLimit = String(DCP.config.get('demoSearchLimit') || 'unlimited');
-    if (searchLimit === '1' || searchLimit === '2') {
-      system += '同一轮回答中 web_search 不超过 ' + searchLimit + ' 次，尽量一次搜准。';
-    } else {
-      system += '同一轮回答中的 web_search 次数不限制，可按任务需要持续检索。';
-    }
-    system += '调用工具前不要输出面向用户的文本。';
-    var tools = [
-      // web_search 的参数口径与 DeepSeek Search API 对齐（2026-11-19 按其文档补全）：
-      // query 1~128 字符且支持整套搜索语法；count 1~50 且**不影响费用**（按次计费，
-      // 填 50 和填 5 一个价）——此前只声明一个 query，模型既不知道能限定站点/语言/
-      // 时间，也没法多要结果，等于白放一半能力
-      { name: 'web_search',
+    // 官方“智能搜索”开关的真实语义在 request.tools 里：
+    //   关闭 → 只有 deepseek_read_url（可读用户给出的链接，不能主动搜索）
+    //   开启 → deepseek_read_url + deepseek_web_search
+    // 桥接必须按这份清单映射，不能自行补 web_search，否则按钮关了仍会搜索。
+    var officialTools = Array.isArray(body.tools) ? body.tools : [];
+    var officialToolNames = officialTools.map(function (tool) { return tool && tool.name; });
+    var allowSearch = officialToolNames.indexOf('deepseek_web_search') !== -1;
+    var allowRead = officialToolNames.indexOf('deepseek_read_url') !== -1;
+    var tools = [];
+    if (allowSearch) {
+      system += '\n\n你可以使用 web_search 工具搜索网页获取实时信息，结果会以 tool_result 返回。' +
+        '需要最新或外部信息时先调用 web_search，不要凭空回答。';
+      if (allowRead) {
+        system += '需要核实细节（日期、数字、原文表述）时，再用 read_url 读取搜索结果中的网页全文。';
+      }
+      system += 'web_search 的参数没有固定搭配，请按当前任务自主选择、灵活组合。';
+      var searchLimit = String(DCP.config.get('demoSearchLimit') || 'unlimited');
+      if (searchLimit === '1' || searchLimit === '2') {
+        system += '同一轮回答中 web_search 不超过 ' + searchLimit + ' 次，尽量一次搜准。';
+      } else {
+        system += '同一轮回答中的 web_search 次数不限制，可按任务需要持续检索。';
+      }
+      tools.push({ name: 'web_search',
         description: '搜索网页获取实时信息，返回标题/链接/摘要列表。需要最新或外部信息时先用本工具。' +
           'query 支持站点限定、排除、精确匹配、语言与时间范围等搜索语法，可按任务需要自主组合。',
         input_schema: {
@@ -285,26 +319,29 @@ var DemoBridge = {
             ori_question: { type: 'string', description: '触发本次搜索的用户原始问题，1~128 字符，能帮助搜索服务理解意图' }
           },
           required: ['query']
-        } }
-    ];
-    // read_url 两种模式都声明：native 走模型对话内的读网页工具；searchapi
-    // 直调独立 Fetch API（/v1/tools/fetch）
-    tools.push({ name: 'read_url', description: '读取指定网页的全文内容。搜索结果里需要核实细节（日期、数字、原文表述）时，用本工具打开对应链接。',
-      input_schema: { type: 'object', properties: { url: { type: 'string', description: '网页 URL' } }, required: ['url'] } });
+        } });
+    }
+    if (allowRead) {
+      if (!allowSearch) {
+        system += '\n\n你可以使用 read_url 工具读取用户提供的网页全文。只有用户给出链接或明确要求读取网页时才调用，不要主动搜索或编造链接。';
+      }
+      tools.push({ name: 'read_url', description: '读取指定网页的全文内容。搜索结果里需要核实细节（日期、数字、原文表述）时，用本工具打开对应链接。',
+        input_schema: { type: 'object', properties: { url: { type: 'string', description: '网页 URL' } }, required: ['url'] } });
+    }
+    if (tools.length) system += '调用工具前不要输出面向用户的文本。';
     var out = {
       model: (DCP.config.get('demoModel') || '').trim() || body.model,
       max_tokens: 8192,
       stream: true,
       system: system,
-      messages: messages,
-      tools: tools
+      messages: messages
     };
-    // 官方 demo 的思考开关是请求字段，不是 UI 状态。桥接此前把它当私有字段
-    // 剥掉，第三方模型因此可能不先思考，直接输出文本再调工具，块顺序与官方
-    // 不一致。思考开启时原样透传，保证与官方同一协议语义。
-    if (body.thinking === true || (body.thinking && body.thinking.type === 'enabled')) {
-      out.thinking = { type: 'enabled' };
-    }
+    if (tools.length) out.tools = tools;
+    // 官方 demo 的思考开关是请求字段，不是 UI 状态。开启时官方发
+    // {type:'enabled'}，关闭时也会显式发 {type:'disabled'}——不能省略，否则
+    // 某些第三方端点会按自己的默认值重新开启思考。这里原样透传官方字段。
+    if (body.thinking === true) out.thinking = { type: 'enabled' };
+    else if (body.thinking && typeof body.thinking === 'object') out.thinking = body.thinking;
     return { url: this.normUrl((DCP.config.get('demoEndpoint') || '').trim()), headers: this.keyHeader(origHeaders), body: out };
   },
 
@@ -889,13 +926,14 @@ var DemoBridge = {
       if (tps.timer) { clearInterval(tps.timer); tps.timer = null; }
       var t = tpsTarget();
       if (t) DCP.emit('tps:update', eventMeta({ tps: t.tps, tokens: t.tokens, elapsed: t.elapsed, estimated: t.estimated, final: true }));
-      DCP.emit('tps:idle', eventMeta());
+      DCP.emit('tps:idle', eventMeta({ state: state || 'stopped' }));
       DCP.emit('session:activity', eventMeta({ state: state || 'stopped' }));
     };
 
     // 先同步构造出站骨架并立刻返回合成 Response；会话恢复改为后台预检，
     // 不再让 IndexedDB 延迟官方加载态。
-    var outbound = this.buildOutbound(body, init.headers || {});
+    var outbound = this.buildOutbound(body, init.headers || {}, { allowPendingAttachments: true });
+    var thinkingEnabled = !!(outbound.body.thinking && outbound.body.thinking.type === 'enabled');
     self._firstUser = this.firstUserText(body.messages);
     var enc = new TextEncoder();
     var q = [], done = false, streamCtl = null, detached = false, consumerGone = false;
@@ -979,6 +1017,17 @@ var DemoBridge = {
         delta: { stop_reason: 'max_tokens', stop_sequence: null }, usage: usage || {} }));
       push(self.sseEvent('message_stop', { type: 'message_stop' }));
       return true;
+    };
+    // 官方 demo 对“已有正文后断流”只展示 stopped/继续按钮，不会把上游
+    // error 的 message 渲染出来。这里必须把真实原因透到界面，否则用户只看到
+    // “已停止”却不知道是限流、超时还是网络断开。
+    var notifyFailure = function (message, kept) {
+      if (detached) return;
+      var detail = String(message || '模型连接中断').slice(0, 300);
+      var text = kept
+        ? DCP.t('连接中断：{message}。已保留生成内容，可点击继续生成', { message: detail })
+        : DCP.t('连接中断：{message}', { message: detail });
+      Utils.toast(text, kept ? 6500 : 5500);
     };
 
     // 切会话后官方 React reader 可能已经卸载，继续转发也不会落盘。这里始终
@@ -1179,7 +1228,7 @@ var DemoBridge = {
             : null;
           if (recovered && recovered.messages) {
             body = Object.assign({}, body, { messages: recovered.messages });
-            outbound = self.buildOutbound(body, init.headers || {});
+            outbound = self.buildOutbound(body, init.headers || {}, { allowPendingAttachments: true });
             self._firstUser = self.firstUserText(body.messages);
             console.log('[DCP] recovered interrupted bridge history', {
               sessionId: recovered.sessionId,
@@ -1282,6 +1331,7 @@ var DemoBridge = {
               }, {})
             });
             emitFailure('模型端点错误 ' + resp.status + '：' + String(em).slice(0, 200), usage);
+            notifyFailure('模型端点错误 ' + resp.status + '：' + String(em).slice(0, 300), false);
             finalize('error', hasVisibleContent ? 'done' : 'error', hasVisibleContent ? 'max_tokens' : null, true);
             return;
           }
@@ -1323,9 +1373,12 @@ var DemoBridge = {
               var b = { type: cb.type, raw: cb, index: nextIdx() };
               blocks.push(b); partial[b.index] = '';
               if (cb.type === 'text' || cb.type === 'thinking' || cb.type === 'tool_use') {
-                openBlocks[b.index] = true;
+                // 某些第三方端点会忽略 thinking:disabled，仍返回 thinking 块。
+                // 官方开关关闭时不向下游转发，避免界面出现推理文本。
+                var forwardBlock = cb.type !== 'thinking' || thinkingEnabled;
+                if (forwardBlock) openBlocks[b.index] = true;
                 if (cb.type === 'text' && cb.text) hasVisibleContent = true;
-                push(self.sseEvent('content_block_start', { type: 'content_block_start', index: b.index, content_block: cb }));
+                if (forwardBlock) push(self.sseEvent('content_block_start', { type: 'content_block_start', index: b.index, content_block: cb }));
               }
             } else if (j.type === 'content_block_delta') {
               var d = j.delta || {};
@@ -1341,6 +1394,7 @@ var DemoBridge = {
               }
               if (d.type === 'text_delta' || d.type === 'thinking_delta' || d.type === 'signature_delta') {
                 if (blk.type === 'tool_use') return;
+                if (blk.type === 'thinking' && !thinkingEnabled) return;
                 if (d.type === 'text_delta') {
                   tps.liveTokens += Utils.estimateTokens(d.text || '');
                   if (d.text) hasVisibleContent = true;
@@ -1354,7 +1408,9 @@ var DemoBridge = {
                 if (b2.type === 'tool_use') {
                   try { b2.raw.input = JSON.parse(partial[b2.index] || '{}'); } catch (e) { b2.raw.input = {}; }
                 }
-                push(self.sseEvent('content_block_stop', { type: 'content_block_stop', index: b2.index }));
+                if (b2.type !== 'thinking' || thinkingEnabled) {
+                  push(self.sseEvent('content_block_stop', { type: 'content_block_stop', index: b2.index }));
+                }
               }
             } else if (j.type === 'message_delta') {
               if (!j.delta || ['end_turn', 'max_tokens', 'tool_use', 'refusal'].indexOf(j.delta.stop_reason) === -1) {
@@ -1443,9 +1499,10 @@ var DemoBridge = {
           finalize('stopped', 'stopped', null, true);
           return;
         }
-        var kept = emitFailure(e && e.message || e, usage);
+        var detail = String(e && e.message || e).slice(0, 300);
+        var kept = emitFailure(detail, usage);
+        notifyFailure(detail, kept);
         if (kept) {
-          if (!detached) Utils.toast(DCP.t('连接中断，已保留生成内容，可点击继续生成'), 4200);
           console.warn('[DCP] stream interrupted; marked partial answer as max_tokens for continuation', e);
         }
         finalize('error', kept ? 'done' : 'error', kept ? 'max_tokens' : null, true);
@@ -1457,7 +1514,9 @@ var DemoBridge = {
         finalize('stopped', 'stopped', null, true);
         return;
       }
-      push(self.sseEvent('error', { type: 'error', error: { type: 'api_error', message: String(e && e.message || e).slice(0, 200) } }));
+      var detail = String(e && e.message || e).slice(0, 300);
+      push(self.sseEvent('error', { type: 'error', error: { type: 'api_error', message: detail } }));
+      notifyFailure(detail, false);
       finalize('error', 'error', null, true);
     });
 

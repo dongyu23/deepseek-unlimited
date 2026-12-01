@@ -115,6 +115,7 @@ var I18N = {
     '该文件类型暂不支持内嵌预览，请下载后查看。': 'This file type cannot be previewed inline. Please download it to view.',
     '文件过大，仅显示前 200KB。': 'File is too large; showing the first 200KB.',
     '正在思考（用时 {n} 秒）': 'Thinking ({n}s)',
+    '已停止（用时 {n} 秒）': 'Stopped after {n}s',
     '-- tok/s': '-- tok/s',
     '实时 -- tok/s': 'Live -- tok/s',
     '实时 {n} tok/s': 'Live {n} tok/s',
@@ -221,6 +222,8 @@ var I18N = {
     '统计失败（可能需要联网）': 'Failed (network required?)',
     '已拦截一次撤回，真实内容已本地保留': 'Recall intercepted; content kept locally',
     '连接中断，已保留生成内容，可点击继续生成': 'Connection interrupted. Generated content was kept; select Continue to resume.',
+    '连接中断：{message}': 'Connection interrupted: {message}',
+    '连接中断：{message}。已保留生成内容，可点击继续生成': 'Connection interrupted: {message}. Generated content was kept; select Continue to resume.',
 
     // ---------- 关于 ----------
     'GitHub 仓库': 'GitHub repo',

@@ -4,6 +4,7 @@
 var UI = {
   _sessionEpoch: 0,
   _sessionSid: '',
+  _sessionKnown: false,
   _querySequence: 0,
   _navigationSequence: 0,
   _warned: new Set(),
@@ -97,12 +98,9 @@ var UI = {
 
   /* ---------- 会话代次与查询令牌 ---------- */
   currentSid: function () {
-    if (typeof Utils !== 'undefined' && Utils.currentSid) return Utils.currentSid() || this._sessionSid || '';
-    if (typeof location !== 'undefined' && location.pathname) {
-      var match = location.pathname.match(/\/a\/chat\/s\/([\w-]+)/);
-      if (match) return match[1];
-    }
-    return this._sessionSid || '';
+    if (this._sessionKnown) return this._sessionSid || '';
+    if (typeof Utils !== 'undefined' && Utils.currentSid) return Utils.currentSid() || '';
+    return '';
   },
   sessionEpoch: function () {
     return this._sessionEpoch;
@@ -119,9 +117,13 @@ var UI = {
   },
   invalidateSession: function (payload) {
     this._sessionEpoch += 1;
-    if (payload && payload.sid != null) this._sessionSid = String(payload.sid);
+    this._sessionKnown = true;
+    if (payload && this.own(payload, 'sessionId')) this._sessionSid = payload.sessionId == null ? '' : String(payload.sessionId);
+    else if (payload && this.own(payload, 'sid')) this._sessionSid = payload.sid == null ? '' : String(payload.sid);
     else this._sessionSid = this.currentSid();
-    try { DCP.emit('ui:session', { epoch: this._sessionEpoch, sid: this.currentSid() }); } catch (e) {}
+    try {
+      DCP.emit('ui:session', { sessionId: this._sessionSid || null, epoch: this._sessionEpoch });
+    } catch (e) {}
   },
   createQueryToken: function () {
     this._querySequence += 1;

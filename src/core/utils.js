@@ -5,8 +5,10 @@ var Utils = {
   isMobile: function () { return window.innerWidth < 640; },
   isDark: function () { return document.body && document.body.classList.contains('dark'); },
   currentSid: function () {
-    var m = location.pathname.match(/\/a\/chat\/s\/([\w-]+)/);
-    return m ? m[1] : '';
+    // demo 会话没有 URL 路由；身份只认官方 SessionRuntime 已确认的 IndexedDB
+    // 会话。找不到运行时或尚未确认时返回空串，绝不回退到主站 URL 正则。
+    var runtime = typeof DCP !== 'undefined' && DCP.modules && DCP.modules.sessionRuntime;
+    return runtime && typeof runtime.currentSessionId === 'function' ? runtime.currentSessionId() : '';
   },
   debounce: function (fn, d) {
     var t;

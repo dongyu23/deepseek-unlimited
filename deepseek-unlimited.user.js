@@ -2,7 +2,7 @@
 // @name         DeepSeek Unlimited
 // @name:zh-CN   DeepSeek 不限流
 // @namespace    https://github.com/dongyu23/deepseek-unlimited
-// @version      1.0.24
+// @version      1.0.29
 // @description  Use your own API key in DeepSeek's official chat-demo page: any Anthropic-compatible model, no daily quota, no 7-day conversation expiry, no 40k-character input cap.
 // @description:zh-CN 在 DeepSeek 官方的 chat-demo 页面里用你自己的 API Key：任意 Anthropic 兼容模型，没有每日额度上限、没有 7 天不活跃断连、没有单次 4 万字输入限制。搜索/起名/思考/图片/上下文占用环全部保留官网体验。
 // @match        https://cdn.deepseek.com/chat-demo*
@@ -289,19 +289,39 @@ function pageWindow() {
 
 /* ---------- 全局命名空间 + 极简事件总线 ---------- */
 var DCP = {
-  version: '1.0.24',
+  version: '1.0.29',
   runtime: HAS_GM ? 'tampermonkey' : 'inject',
   pageWindow: pageWindow,
   bridge: Bridge,
   modules: dict(),
   _ev: dict(),
   on: function (name, fn) {
-    if (!name || typeof fn !== 'function') return;
-    (this._ev[name] || (this._ev[name] = [])).push(fn);
+    if (!name || typeof fn !== 'function') return function () {};
+    var list = this._ev[name] || (this._ev[name] = []);
+    list.push(fn);
+    var self = this;
+    return function () { self.off(name, fn); };
+  },
+  off: function (name, fn) {
+    if (!name) return false;
+    var list = this._ev[name];
+    if (!list) return false;
+    if (typeof fn !== 'function') {
+      delete this._ev[name];
+      return true;
+    }
+    var next = list.filter(function (item) { return item !== fn; });
+    if (next.length === list.length) return false;
+    if (next.length) this._ev[name] = next;
+    else delete this._ev[name];
+    return true;
   },
   emit: function (name, payload) {
-    var list = this._ev[name] || [];
+    var list = (this._ev[name] || []).slice();
     for (var i = 0; i < list.length; i++) {
+      // A handler may tear down a later handler while this event is being
+      // dispatched. Honour that teardown instead of calling a detached listener.
+      if ((this._ev[name] || []).indexOf(list[i]) === -1) continue;
       try { list[i](payload); }
       catch (e) { console.error('[DCP]', redactText(name), redactLog(e)); }
     }
@@ -994,8 +1014,10 @@ var Utils = {
   isMobile: function () { return window.innerWidth < 640; },
   isDark: function () { return document.body && document.body.classList.contains('dark'); },
   currentSid: function () {
-    var m = location.pathname.match(/\/a\/chat\/s\/([\w-]+)/);
-    return m ? m[1] : '';
+    // demo 会话没有 URL 路由；身份只认官方 SessionRuntime 已确认的 IndexedDB
+    // 会话。找不到运行时或尚未确认时返回空串，绝不回退到主站 URL 正则。
+    var runtime = typeof DCP !== 'undefined' && DCP.modules && DCP.modules.sessionRuntime;
+    return runtime && typeof runtime.currentSessionId === 'function' ? runtime.currentSessionId() : '';
   },
   debounce: function (fn, d) {
     var t;
@@ -1145,6 +1167,7 @@ DCP.register('utils', Utils);
 var UI = {
   _sessionEpoch: 0,
   _sessionSid: '',
+  _sessionKnown: false,
   _querySequence: 0,
   _navigationSequence: 0,
   _warned: new Set(),
@@ -1238,12 +1261,9 @@ var UI = {
 
   /* ---------- 会话代次与查询令牌 ---------- */
   currentSid: function () {
-    if (typeof Utils !== 'undefined' && Utils.currentSid) return Utils.currentSid() || this._sessionSid || '';
-    if (typeof location !== 'undefined' && location.pathname) {
-      var match = location.pathname.match(/\/a\/chat\/s\/([\w-]+)/);
-      if (match) return match[1];
-    }
-    return this._sessionSid || '';
+    if (this._sessionKnown) return this._sessionSid || '';
+    if (typeof Utils !== 'undefined' && Utils.currentSid) return Utils.currentSid() || '';
+    return '';
   },
   sessionEpoch: function () {
     return this._sessionEpoch;
@@ -1260,9 +1280,13 @@ var UI = {
   },
   invalidateSession: function (payload) {
     this._sessionEpoch += 1;
-    if (payload && payload.sid != null) this._sessionSid = String(payload.sid);
+    this._sessionKnown = true;
+    if (payload && this.own(payload, 'sessionId')) this._sessionSid = payload.sessionId == null ? '' : String(payload.sessionId);
+    else if (payload && this.own(payload, 'sid')) this._sessionSid = payload.sid == null ? '' : String(payload.sid);
     else this._sessionSid = this.currentSid();
-    try { DCP.emit('ui:session', { epoch: this._sessionEpoch, sid: this.currentSid() }); } catch (e) {}
+    try {
+      DCP.emit('ui:session', { sessionId: this._sessionSid || null, epoch: this._sessionEpoch });
+    } catch (e) {}
   },
   createQueryToken: function () {
     this._querySequence += 1;
@@ -1702,6 +1726,7 @@ var I18N = {
     '该文件类型暂不支持内嵌预览，请下载后查看。': 'This file type cannot be previewed inline. Please download it to view.',
     '文件过大，仅显示前 200KB。': 'File is too large; showing the first 200KB.',
     '正在思考（用时 {n} 秒）': 'Thinking ({n}s)',
+    '已停止（用时 {n} 秒）': 'Stopped after {n}s',
     '-- tok/s': '-- tok/s',
     '实时 -- tok/s': 'Live -- tok/s',
     '实时 {n} tok/s': 'Live {n} tok/s',
@@ -1808,6 +1833,8 @@ var I18N = {
     '统计失败（可能需要联网）': 'Failed (network required?)',
     '已拦截一次撤回，真实内容已本地保留': 'Recall intercepted; content kept locally',
     '连接中断，已保留生成内容，可点击继续生成': 'Connection interrupted. Generated content was kept; select Continue to resume.',
+    '连接中断：{message}': 'Connection interrupted: {message}',
+    '连接中断：{message}。已保留生成内容，可点击继续生成': 'Connection interrupted: {message}. Generated content was kept; select Continue to resume.',
 
     // ---------- 关于 ----------
     'GitHub 仓库': 'GitHub repo',
@@ -2028,7 +2055,7 @@ var DemoApi = {
     var raw = String(ep || this.DEFAULT_BASE).trim();
     try {
       var u = new URL(raw);
-      return u.protocol === 'https:' && u.origin === this.OFFICIAL_ORIGIN &&
+      return u.protocol === 'https:' && this.OFFICIAL_ORIGINS.indexOf(u.origin) !== -1 &&
         !u.username && !u.password && !u.search && !u.hash &&
         /^\/anthropic\/v1(?:\/messages)?\/?$/.test(u.pathname);
     } catch (e) {
@@ -2051,14 +2078,330 @@ var DemoApi = {
   FILE_CACHE_MAX_ENTRIES: 64,
   FILE_CACHE_MAX_BYTES: 32 * 1024 * 1024,
   FILE_WAIT_TIMEOUT_MS: 8000,
+  // 官方 Files API 不提供原文件下载；编辑/重发/刷新后的图片只能依赖上传时
+  // 留下的正文。内存 LRU 是热缓存，IndexedDB 是跨刷新/跨标签的冷存储。
+  FILE_DB_NAME: 'dcp-official-attachments',
+  FILE_DB_VERSION: 1,
+  FILE_DB_STORE: 'files',
+  FILE_DB_MAX_ENTRIES: 128,
+  FILE_DB_MAX_BYTES: 64 * 1024 * 1024,
+  FILE_DB_MAX_FILE_BYTES: 16 * 1024 * 1024,
+  FILE_DB_TIMEOUT_MS: 3000,
   _fileTexts: Object.create(null),
   _fileBytes: 0,
   _fileSeq: 0,
+  _fileDbPromise: null,
+  _durableLoads: Object.create(null),
   _textExtRe: /\.(txt|md|csv|tsv|json|log|ya?ml|yml|ini|conf|cfg|html?|css|js|mjs|cjs|ts|tsx|jsx|py|go|java|c|cc|cpp|cxx|h|hpp|rs|rb|sh|bash|zsh|sql|xml|toml|dot|gv|proto|tex|bib|sty|cls|lisp|el|vim|r|lua|pl|pm|php|ps1|bat|cmd|awk|sed|make|mk|cmake|gradle|sbt|scala|kt|kts|swift|m|mm|dart|erl|hrl|ex|exs|clj|hs|lhs|ml|mli|fs|fsi|fsx|nim|cr|d|zig|v|sv|vhd|asm|s)$/i,
 
   _shouldCacheFiles: function () {
     return !!DCP.config.get('demoCustom');
   },
+
+  /* ---------- Blob / DataURL 归一 ---------- */
+  _bytesToBase64: function (bytes) {
+    var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    var out = '', i, a, b, c;
+    for (i = 0; i < bytes.length; i += 3) {
+      a = bytes[i];
+      b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+      c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+      out += chars[a >> 2];
+      out += chars[((a & 3) << 4) | (b >> 4)];
+      out += i + 1 < bytes.length ? chars[((b & 15) << 2) | (c >> 6)] : '=';
+      out += i + 2 < bytes.length ? chars[c & 63] : '=';
+    }
+    return out;
+  },
+  _base64ToBytes: function (text) {
+    var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    var clean = String(text || '').replace(/\s+/g, '').replace(/=+$/, '');
+    var out = [], acc = 0, bits = 0, i, value;
+    for (i = 0; i < clean.length; i++) {
+      value = chars.indexOf(clean[i]);
+      if (value < 0) continue;
+      acc = (acc << 6) | value;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out.push((acc >> bits) & 255);
+      }
+    }
+    return out;
+  },
+  _blobToDataUrl: function (blob) {
+    if (!blob) return Promise.resolve('');
+    var self = this;
+    var type = String(blob.type || 'application/octet-stream');
+    if (typeof FileReader !== 'undefined') {
+      return new Promise(function (resolve, reject) {
+        try {
+          var reader = new FileReader();
+          reader.onload = function () { resolve(String(reader.result || '')); };
+          reader.onerror = function () { reject(reader.error || new Error('blob read failed')); };
+          reader.onabort = function () { reject(new Error('blob read aborted')); };
+          reader.readAsDataURL(blob);
+        } catch (e) { reject(e); }
+      });
+    }
+    if (typeof blob.arrayBuffer === 'function') {
+      return blob.arrayBuffer().then(function (buffer) {
+        var bytes = typeof Uint8Array !== 'undefined' ? new Uint8Array(buffer) : [];
+        for (var i = 0; i < buffer.byteLength; i++) bytes[i] = buffer[i];
+        return 'data:' + type + ';base64,' + self._bytesToBase64(bytes);
+      });
+    }
+    return Promise.reject(new Error('blob reader unavailable'));
+  },
+  _dataUrlToBlob: function (dataUrl) {
+    var match = /^data:([^,]*?),(.*)$/is.exec(String(dataUrl || ''));
+    if (!match) return null;
+    var mime = String(match[1].split(';')[0] || 'application/octet-stream');
+    var payload = match[2], bytes;
+    if (/;base64$/i.test(match[1])) bytes = this._base64ToBytes(payload);
+    else {
+      var decoded = '';
+      try { decoded = typeof decodeURIComponent === 'function' ? decodeURIComponent(payload) : payload; } catch (e) { decoded = payload; }
+      bytes = [];
+      for (var i = 0; i < decoded.length; i++) bytes.push(decoded.charCodeAt(i) & 255);
+    }
+    if (typeof Blob === 'undefined') return null;
+    try {
+      var array = typeof Uint8Array !== 'undefined' ? new Uint8Array(bytes) : bytes;
+      return new Blob([array], { type: mime });
+    } catch (e) { return null; }
+  },
+
+  /* ---------- 有界 IndexedDB 冷缓存 ---------- */
+  _openFileDb: function () {
+    var self = this;
+    if (typeof indexedDB === 'undefined' || !indexedDB || typeof indexedDB.open !== 'function') {
+      return Promise.resolve(null);
+    }
+    if (this._fileDbPromise) return this._fileDbPromise;
+    this._fileDbPromise = new Promise(function (resolve) {
+      var req = null, settled = false, db = null;
+      var timer = setTimeout(function () { done(null); }, self.FILE_DB_TIMEOUT_MS);
+      function done(value) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!value) self._fileDbPromise = null;
+        resolve(value);
+      }
+      try { req = indexedDB.open(self.FILE_DB_NAME, self.FILE_DB_VERSION); }
+      catch (e) { done(null); return; }
+      if (!req) { done(null); return; }
+      req.onupgradeneeded = function () {
+        try {
+          db = req.result;
+          if (!db.objectStoreNames.contains(self.FILE_DB_STORE)) {
+            db.createObjectStore(self.FILE_DB_STORE, { keyPath: 'id' });
+          }
+        } catch (e) { done(null); }
+      };
+      req.onsuccess = function () {
+        if (settled) { try { req.result.close(); } catch (e) {} return; }
+        db = req.result;
+        if (!db.objectStoreNames.contains(self.FILE_DB_STORE)) { done(null); try { db.close(); } catch (e) {} return; }
+        done(db);
+      };
+      req.onerror = function () { done(null); };
+      req.onabort = function () { done(null); };
+      req.onblocked = function () { done(null); };
+    });
+    return this._fileDbPromise;
+  },
+  _persistFileRecord: function (rec) {
+    if (!rec || !rec.id || !rec.blob) return Promise.resolve(false);
+    if (rec.blob.size > this.FILE_DB_MAX_FILE_BYTES) return Promise.resolve(false);
+    var self = this;
+    var snapshot = {
+      id: rec.id,
+      name: rec.name,
+      type: rec.type,
+      size: rec.size,
+      weightBytes: rec.weightBytes || 0,
+      storedBytes: rec.blob.size || rec.size || 0,
+      lastUsed: rec.lastUsed || Date.now(),
+      createdAt: rec.createdAt || Date.now(),
+      blob: rec.blob,
+      text: typeof rec.text === 'string' ? rec.text : undefined,
+      metadata: rec.metadata || {}
+    };
+    return this._openFileDb().then(function (db) {
+      if (!db) return false;
+      return new Promise(function (resolve) {
+        var tx = null, settled = false;
+        var timer = setTimeout(function () { done(false); }, self.FILE_DB_TIMEOUT_MS);
+        function done(ok) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (ok) rec.persisted = true;
+          resolve(!!ok);
+        }
+        try {
+          tx = db.transaction(self.FILE_DB_STORE, 'readwrite');
+          var store = tx.objectStore(self.FILE_DB_STORE);
+          store.put(snapshot);
+          var getAll = store.getAll();
+          getAll.onsuccess = function () {
+            try {
+              var rows = getAll.result || [];
+              rows.sort(function (a, b) {
+                return (a.lastUsed || 0) - (b.lastUsed || 0) || (a.createdAt || 0) - (b.createdAt || 0);
+              });
+              var total = rows.reduce(function (sum, row) { return sum + (Number(row.storedBytes) || 0); }, 0);
+              for (var i = 0; i < rows.length; i++) {
+                if (rows.length <= self.FILE_DB_MAX_ENTRIES && total <= self.FILE_DB_MAX_BYTES) break;
+                try { store.delete(rows[i].id); } catch (e) {}
+                rows.splice(i, 1);
+                i--;
+                total = rows.reduce(function (sum, row) { return sum + (Number(row.storedBytes) || 0); }, 0);
+              }
+            } catch (e) {}
+          };
+          tx.oncomplete = function () { done(true); };
+          tx.onerror = function () { done(false); };
+          tx.onabort = function () { done(false); };
+        } catch (e) { done(false); }
+      });
+    });
+  },
+  _loadDurableFileRecord: function (id) {
+    if (!id) return Promise.resolve(null);
+    var self = this;
+    return this._openFileDb().then(function (db) {
+      if (!db) return null;
+      return new Promise(function (resolve) {
+        var tx = null, settled = false;
+        var timer = setTimeout(function () { done(null); }, self.FILE_DB_TIMEOUT_MS);
+        function done(value) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value || null);
+        }
+        try {
+          tx = db.transaction(self.FILE_DB_STORE, 'readonly');
+          var get = tx.objectStore(self.FILE_DB_STORE).get(id);
+          get.onsuccess = function () { done(get.result || null); };
+          get.onerror = function () { done(null); };
+          tx.onabort = function () { done(null); };
+          tx.onerror = function () { done(null); };
+        } catch (e) { done(null); }
+      });
+    });
+  },
+  _clearDurableFileCache: function () {
+    var self = this;
+    return this._openFileDb().then(function (db) {
+      if (!db) return false;
+      return new Promise(function (resolve) {
+        var tx = null, settled = false;
+        var timer = setTimeout(function () { done(false); }, self.FILE_DB_TIMEOUT_MS);
+        function done(ok) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(!!ok);
+        }
+        try {
+          tx = db.transaction(self.FILE_DB_STORE, 'readwrite');
+          tx.objectStore(self.FILE_DB_STORE).clear();
+          tx.oncomplete = function () { done(true); };
+          tx.onerror = function () { done(false); };
+          tx.onabort = function () { done(false); };
+        } catch (e) { done(false); }
+      });
+    });
+  },
+  _rehydrateFileRecord: function (raw) {
+    if (!raw || !raw.id) return null;
+    if (this._fileTexts[raw.id]) return this._fileTexts[raw.id];
+    var blob = raw.blob || null;
+    if (!blob && raw.dataUrl) blob = this._dataUrlToBlob(raw.dataUrl);
+    if (!blob && typeof raw.text === 'string' && typeof Blob !== 'undefined') {
+      try { blob = new Blob([raw.text], { type: raw.type || 'text/plain' }); } catch (e) {}
+    }
+    var meta = raw.metadata || {
+      filename: raw.name,
+      mime_type: raw.type,
+      size_bytes: raw.size
+    };
+    var rec = this._createFileRecord(raw.id, blob, meta, true);
+    if (rec && typeof raw.text === 'string' && !rec.text) {
+      rec.text = raw.text;
+      rec.error = null;
+      this._finishFileRead(rec);
+    }
+    return rec;
+  },
+  loadFileRecord: function (id) {
+    id = id == null ? '' : String(id);
+    if (!id) return Promise.resolve(null);
+    if (this._fileTexts[id]) {
+      this._touchFileRecord(this._fileTexts[id]);
+      return Promise.resolve(this._fileTexts[id]);
+    }
+    if (this._durableLoads[id]) return this._durableLoads[id];
+    var self = this;
+    var pending = this._loadDurableFileRecord(id).then(function (raw) {
+      return raw ? self._rehydrateFileRecord(raw) : null;
+    }).then(function (rec) {
+      delete self._durableLoads[id];
+      return rec;
+    }, function () {
+      delete self._durableLoads[id];
+      return null;
+    });
+    this._durableLoads[id] = pending;
+    return pending;
+  },
+  findFileRecordForUpload: function (file, since) {
+    var best = null;
+    Object.keys(this._fileTexts).forEach(function (id) {
+      var rec = this._fileTexts[id];
+      if (!rec) return;
+      if (rec.file === file || rec.blob === file) { best = rec; return; }
+      if (since && (rec.createdAt || 0) < since - 1000) return;
+      if (file && rec.name === file.name && rec.size === file.size && rec.type === file.type) {
+        if (!best || (rec.createdAt || 0) > (best.createdAt || 0)) best = rec;
+      }
+    }, this);
+    return best;
+  },
+  rememberFile: function (id, file, meta) {
+    return this._createFileRecord(id, file, meta || {}, true);
+  },
+  deleteFileRecord: function (id) {
+    id = id == null ? '' : String(id);
+    if (!id) return Promise.resolve(false);
+    this._evictFileRecord(id);
+    var self = this;
+    return this._openFileDb().then(function (db) {
+      if (!db) return false;
+      return new Promise(function (resolve) {
+        var tx = null, settled = false;
+        var timer = setTimeout(function () { done(false); }, self.FILE_DB_TIMEOUT_MS);
+        function done(ok) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(!!ok);
+        }
+        try {
+          tx = db.transaction(self.FILE_DB_STORE, 'readwrite');
+          tx.objectStore(self.FILE_DB_STORE).delete(id);
+          tx.oncomplete = function () { done(true); };
+          tx.onerror = function () { done(false); };
+          tx.onabort = function () { done(false); };
+        } catch (e) { done(false); }
+      });
+    });
+  },
+
   _touchFileRecord: function (rec) {
     if (!rec) return;
     rec.lastUsed = Date.now();
@@ -2102,7 +2445,7 @@ var DemoApi = {
     this._touchFileRecord(rec);
     this._enforceFileLimits();
   },
-  clearFileCache: function () {
+  clearFileCache: function (clearDurable) {
     var self = this;
     Object.keys(this._fileTexts).forEach(function (id) {
       var rec = self._fileTexts[id];
@@ -2117,6 +2460,7 @@ var DemoApi = {
       delete self._fileTexts[id];
     });
     this._fileBytes = 0;
+    return clearDurable === false ? Promise.resolve(false) : this._clearDurableFileCache();
   },
   _finishFileRead: function (rec, error) {
     if (!rec || rec._readyDone) return;
@@ -2175,8 +2519,16 @@ var DemoApi = {
       return;
     }
     if (typeof FileReader === 'undefined') {
-      rec.error = 'image_reader_unavailable';
-      self._finishFileRead(rec);
+      self._blobToDataUrl(file).then(function (dataUrl) {
+        rec.dataUrl = String(dataUrl || '');
+        var match = rec.dataUrl.match(/^data:([^;]+);base64,/i);
+        rec.mediaType = (match && match[1]) || file.type || '';
+        self._finishFileRead(rec);
+      }, function () {
+        rec.error = 'image_reader_unavailable';
+        rec.dataUrl = undefined;
+        self._finishFileRead(rec);
+      });
       return;
     }
     try {
@@ -2204,8 +2556,8 @@ var DemoApi = {
       self._finishFileRead(rec);
     }
   },
-  _createFileRecord: function (id, file, meta) {
-    if (!id || !this._shouldCacheFiles()) return null;
+  _createFileRecord: function (id, file, meta, force) {
+    if (!id || (!force && !this._shouldCacheFiles())) return null;
     id = String(id);
     meta = meta && typeof meta === 'object' ? meta : {};
     var name = String(meta.filename || (file && file.name) || '');
@@ -2216,9 +2568,15 @@ var DemoApi = {
     else size = Math.max(size, fileSize);
     var rec = {
       id: id,
+      officialId: id,
       name: name,
       type: type,
       size: size,
+      file: file || null,
+      blob: file || null,
+      metadata: { filename: name, mime_type: type, size_bytes: size },
+      createdAt: Date.now(),
+      persisted: false,
       lastUsed: 0,
       usedSeq: 0,
       truncated: false,
@@ -2239,8 +2597,10 @@ var DemoApi = {
     var looksText = /^text\//.test(type) || this._textExtRe.test(name);
     var looksImage = /^image\//.test(type);
     if (looksText) rec.weightBytes = Math.min(size, this.FILE_TEXT_MAX_BYTES);
-    else if (looksImage && DCP.config.get('demoMultimodal')) rec.weightBytes = Math.min(size, this.FILE_IMAGE_MAX_BYTES);
+    else if (looksImage) rec.weightBytes = Math.min(size, this.FILE_IMAGE_MAX_BYTES);
     this._cacheFileRecord(rec);
+    // 内存 LRU 逐出不等于删除：冷存储仍保留原文件，刷新/跨标签可恢复。
+    this._persistFileRecord(rec);
     if (rec.evicted) {
       rec.error = 'evicted';
       this._finishFileRead(rec);
@@ -2248,7 +2608,10 @@ var DemoApi = {
     }
     if (looksText) this._readTextFile(rec, file);
     else if (looksImage) {
-      if (!DCP.config.get('demoMultimodal')) {
+      if (!file) {
+        rec.error = 'image_bytes_unavailable';
+        this._finishFileRead(rec);
+      } else if (!DCP.config.get('demoMultimodal')) {
         rec.skipped = true;
         this._finishFileRead(rec);
       } else this._readImageFile(rec, file);
@@ -2257,7 +2620,9 @@ var DemoApi = {
   },
   _missingFileRecord: function (id) {
     var rec = {
-      id: id, name: '', type: '', size: 0, lastUsed: Date.now(), usedSeq: 0,
+      id: id, officialId: id, name: '', type: '', size: 0,
+      file: null, blob: null, metadata: {}, createdAt: 0, persisted: false,
+      lastUsed: Date.now(), usedSeq: 0,
       truncated: false, error: 'not_found', timedOut: false, skipped: false,
       text: undefined, dataUrl: undefined, mediaType: '', weightBytes: 0, cached: false,
       evicted: false, ready: null, _readyDone: true, _resolveReady: null
@@ -2270,6 +2635,7 @@ var DemoApi = {
     return new Promise(function (resolve) {
       var settled = false;
       var pollTimer = null;
+      var nextDurableCheck = 0;
       var done = function (rec) {
         if (settled) return;
         settled = true;
@@ -2294,12 +2660,32 @@ var DemoApi = {
           done(rec);
         });
       };
-      var check = function () {
-        var rec = self._fileTexts[id];
-        if (rec) { awaitReady(rec); return; }
+      var schedule = function () {
+        if (settled) return;
         var remaining = deadline - Date.now();
         if (remaining <= 0) { done(self._missingFileRecord(id)); return; }
-        pollTimer = setTimeout(check, Math.min(25, remaining));
+        pollTimer = setTimeout(check, Math.min(50, remaining));
+      };
+      var check = function () {
+        if (settled) return;
+        var rec = self._fileTexts[id];
+        if (rec) { awaitReady(rec); return; }
+        var now = Date.now();
+        if (now >= nextDurableCheck) {
+          nextDurableCheck = now + 100;
+          var remaining = Math.max(1, deadline - now);
+          var load = self.loadFileRecord(id);
+          if (Utils && typeof Utils.withTimeout === 'function') {
+            load = Utils.withTimeout(load, remaining, 'attachment lookup timed out');
+          }
+          load.then(function (loaded) {
+            if (settled) return;
+            if (loaded) { awaitReady(loaded); return; }
+            schedule();
+          }, function () { schedule(); });
+          return;
+        }
+        schedule();
       };
       check();
     });
@@ -2342,8 +2728,10 @@ var DemoApi = {
         if (!resp || resp.ok === false || typeof resp.clone !== 'function') return resp;
         try {
           resp.clone().json().then(function (meta) {
-            if (!meta || !meta.id) return;
-            self._createFileRecord(meta.id, file, meta);
+            if (!meta) return;
+            var id = meta.id || meta.file_id || meta.fileId;
+            if (!id) return;
+            self._createFileRecord(id, file, meta);
           }, function () {});
         } catch (e) {}
         return resp;
@@ -2352,6 +2740,257 @@ var DemoApi = {
       // 非 FormData 或不可读取的 body 保持官方原生行为。
       return orig.call(selfArg, req);
     });
+  },
+
+  /* ---------- 图片源归一 / 编辑重发恢复 ---------- */
+  _uploadHelper: function () {
+    return DCP.modules && DCP.modules.officialUpload || null;
+  },
+  _isOfficialTargetUrl: function (url) {
+    try {
+      var u = new URL(url);
+      return this.OFFICIAL_ORIGINS.indexOf(u.origin) !== -1 &&
+        u.pathname === this.OFFICIAL_MESSAGES_PATH && !u.search && !u.hash;
+    } catch (e) { return false; }
+  },
+  normalizeImageSource: function (source, block) {
+    if (typeof source === 'string') source = { url: source };
+    if (!source || typeof source !== 'object') source = block || {};
+    var id = source.file_id || source.fileId || source.fileID;
+    if (id || source.type === 'file') {
+      return id ? { type: 'file', file_id: String(id) } : null;
+    }
+    var dataUrl = source.dataUrl || source.data_url || '';
+    if (!dataUrl && typeof source.data === 'string' && /^data:/i.test(source.data)) dataUrl = source.data;
+    if (!dataUrl && typeof source.url === 'string' && /^data:/i.test(source.url)) dataUrl = source.url;
+    if (dataUrl) {
+      var match = /^data:([^;,]+)(;base64)?,/i.exec(dataUrl);
+      return {
+        type: 'base64',
+        media_type: String(source.media_type || source.mediaType || source.mimeType || (match && match[1]) || 'image/png'),
+        data: String(dataUrl).slice(String(dataUrl).indexOf(',') + 1),
+        encoding: match && match[2] ? 'base64' : 'text'
+      };
+    }
+    if (source.type === 'base64' || source.data) {
+      return {
+        type: 'base64',
+        media_type: String(source.media_type || source.mediaType || source.mimeType || 'image/png'),
+        data: String(source.data || '')
+      };
+    }
+    var url = source.url || source.src || source.href || source.blobUrl || source.blob_url;
+    if (typeof url === 'string' && url) {
+      if (/^blob:/i.test(url)) {
+        return { type: 'blob', url: url, media_type: String(source.media_type || source.mediaType || source.mimeType || '') };
+      }
+      return { type: 'url', url: url, media_type: String(source.media_type || source.mediaType || source.mimeType || '') };
+    }
+    return null;
+  },
+  _attachmentError: function (name, code) {
+    var error = new Error('附件「' + String(name || '未命名文件') + '」的原始数据不可用，请移除后重新添加附件再发送。');
+    error.code = code || 'ATTACHMENT_BYTES_UNAVAILABLE';
+    return error;
+  },
+  _reconstructBodyAttachments: async function (body) {
+    var search = DCP.modules && DCP.modules.demoSearch;
+    if (!search || !Array.isArray(body.messages)) return { body: body, changed: false, metadata: {} };
+    var session = null;
+    try {
+      if (typeof search.currentSession === 'function') {
+        var pending = search.currentSession();
+        session = Utils && typeof Utils.withTimeout === 'function'
+          ? await Utils.withTimeout(pending, 1500, 'attachment session lookup timed out')
+          : await pending;
+      }
+      if (!session && typeof search.findSessionByRequestMessages === 'function') {
+        pending = search.findSessionByRequestMessages(body.messages, Date.now(), true);
+        session = Utils && typeof Utils.withTimeout === 'function'
+          ? await Utils.withTimeout(pending, 1500, 'attachment session lookup timed out')
+          : await pending;
+      }
+    } catch (e) { session = null; }
+    if (!session || typeof search.reconstructRequestAttachments !== 'function') {
+      return { body: body, changed: false, metadata: {} };
+    }
+    var result = search.reconstructRequestAttachments(body.messages, session);
+    if (!result || !Array.isArray(result.messages)) return { body: body, changed: false, metadata: {} };
+    return {
+      body: Object.assign({}, body, { messages: result.messages }),
+      changed: !!result.changed,
+      metadata: result.metadata || {}
+    };
+  },
+  _recoverBlockBlob: function (block, meta) {
+    var helper = this._uploadHelper();
+    var norm = this.normalizeImageSource(block && block.source, block);
+    if (!norm) return Promise.resolve(null);
+    if (norm.type === 'base64') {
+      if (helper && typeof helper.dataUrlToBlob === 'function') {
+        try { return Promise.resolve(helper.dataUrlToBlob('data:' + norm.media_type + ';base64,' + norm.data)); } catch (e) {}
+      }
+      return Promise.resolve(this._dataUrlToBlob('data:' + norm.media_type + ';base64,' + norm.data));
+    }
+    if (norm.type === 'blob' || norm.type === 'url') {
+      if (helper && typeof helper.recoverBlob === 'function') {
+        return Promise.resolve(helper.recoverBlob(norm.url)).catch(function () { return null; });
+      }
+      if (norm.type === 'blob') return Promise.resolve(null);
+    }
+    if (norm.type === 'file' && helper && typeof helper.findCardForSource === 'function') {
+      var card = helper.findCardForSource({
+        file_id: norm.file_id,
+        name: meta && meta.name,
+        filename: meta && meta.name
+      }, {});
+      if (card && typeof helper.recoverBlobFromCard === 'function') {
+        return Promise.resolve(helper.recoverBlobFromCard(card)).catch(function () { return null; });
+      }
+    }
+    return Promise.resolve(null);
+  },
+  _uploadRecoveredBlob: function (blob, block, meta) {
+    var self = this;
+    var helper = this._uploadHelper();
+    if (!helper || typeof helper.upload !== 'function') {
+      return Promise.reject(this._attachmentError(meta && meta.name, 'OFFICIAL_UPLOAD_UNAVAILABLE'));
+    }
+    var name = String((meta && meta.name) || (block && (block.name || block.title)) || 'image.png');
+    var type = String(blob.type || (meta && meta.mimeType) || 'image/png');
+    var file = helper.fileFromBlob ? helper.fileFromBlob(blob, name, type) : blob;
+    return Promise.resolve(helper.upload(file, {})).then(function (result) {
+      if (!result || !result.ok || !result.fileId) {
+        var error = self._attachmentError(name, 'OFFICIAL_UPLOAD_FAILED');
+        error.cause = result && result.error || 'upload failed';
+        throw error;
+      }
+      var record = result.record || self.rememberFile(result.fileId, file, result.metadata || {
+        filename: name, mime_type: type, size_bytes: file.size
+      });
+      return { record: record, fileId: result.fileId, card: result.card || null };
+    });
+  },
+  _ensureThirdPartyImage: async function (block, meta) {
+    var self = this;
+    var norm = this.normalizeImageSource(block && block.source, block);
+    if (!norm) throw this._attachmentError(meta && meta.name);
+    if (norm.type === 'base64') {
+      return { source: { type: 'base64', media_type: norm.media_type, data: norm.data }, changed: true };
+    }
+    var record = null;
+    if (norm.type === 'file') record = await this.loadFileRecord(norm.file_id);
+    var dataUrl = record && record.dataUrl;
+    if (!dataUrl && record && record.blob) dataUrl = await this._blobToDataUrl(record.blob);
+    if (!dataUrl) {
+      var blob = await this._recoverBlockBlob(block, meta);
+      if (blob) {
+        var helper = this._uploadHelper();
+        if (helper && typeof helper.upload === 'function') {
+          var uploaded = await this._uploadRecoveredBlob(blob, block, meta);
+          record = uploaded.record;
+          if (!dataUrl && record && record.dataUrl) dataUrl = record.dataUrl;
+          if (!dataUrl && record && record.blob) dataUrl = await this._blobToDataUrl(record.blob);
+        } else {
+          dataUrl = await this._blobToDataUrl(blob);
+        }
+      }
+    }
+    if (!dataUrl || dataUrl.indexOf('base64,') === -1) {
+      throw this._attachmentError((meta && meta.name) || (record && record.name) || norm.file_id || 'image');
+    }
+    var mediaType = (record && record.mediaType) || norm.media_type ||
+      (dataUrl.match(/^data:([^;]+);base64,/i) || [])[1] || 'image/png';
+    return {
+      source: { type: 'base64', media_type: mediaType, data: dataUrl.slice(dataUrl.indexOf('base64,') + 7) },
+      changed: true
+    };
+  },
+  _ensureOfficialImage: async function (block, meta) {
+    var self = this;
+    var norm = this.normalizeImageSource(block && block.source, block);
+    if (!norm) throw this._attachmentError(meta && meta.name);
+    if (norm.type === 'file') {
+      // 官方端点自己仍持有 file_id；本地没有正文不应阻断官方透传，也不必
+      // 为一次官方请求等待 IndexedDB。需要正文的是第三方端点分支。
+      return { source: { type: 'file', file_id: norm.file_id }, changed: true };
+    }
+    if (norm.type === 'url') return { source: { type: 'url', url: norm.url }, changed: true };
+    var recovered = await this._recoverBlockBlob(block, meta);
+    if (!recovered) throw this._attachmentError(meta && meta.name);
+    var uploadedAgain = await this._uploadRecoveredBlob(recovered, block, meta);
+    return { source: { type: 'file', file_id: uploadedAgain.fileId }, changed: true };
+  },
+  prepareAttachmentsForTarget: async function (body, targetUrl, metadata) {
+    metadata = metadata || {};
+    var official = this._isOfficialTargetUrl(targetUrl);
+    var multimodal = !!DCP.config.get('demoMultimodal');
+    var self = this;
+    var waitIds = [];
+    (body.messages || []).forEach(function (m) {
+      if (!m || !Array.isArray(m.content)) return;
+      m.content.forEach(function (block) {
+        if (!block || (block.type !== 'image' && block.type !== 'document' && block.type !== 'file')) return;
+        var norm = self.normalizeImageSource(block.source, block);
+        var id = norm && norm.file_id;
+        if (id && !official && (block.type !== 'image' || multimodal)) waitIds.push(id);
+      });
+    });
+    if (waitIds.length) await this.waitForFiles(waitIds, this.FILE_WAIT_TIMEOUT_MS);
+    var changed = false;
+    var messages = (body.messages || []).map(function (m) {
+      if (!m || !Array.isArray(m.content)) return m;
+      var content = m.content.map(function (block) {
+        if (!block || (block.type !== 'image' && block.type !== 'document' && block.type !== 'file')) return block;
+        var norm = self.normalizeImageSource(block.source, block);
+        if (!norm) return block;
+        var meta = metadata[norm.file_id] || {};
+        if (block.type === 'image' || (block.type === 'file' && /^image\//i.test(meta.mimeType || ''))) {
+          if (!official && !multimodal) {
+            changed = true;
+            return { type: 'text', text: '【图片：' + ((meta && meta.name) || block.name || block.title || norm.file_id || 'image') + '，当前模型不支持图片输入，已忽略】' };
+          }
+          var ensured = official ? self._ensureOfficialImage(block, meta) : self._ensureThirdPartyImage(block, meta);
+          // 下面的异步映射在 Promise.all 中处理，这里先占位。
+          return ensured.then(function (result) {
+            if (JSON.stringify(block.source || {}) !== JSON.stringify(result.source)) changed = true;
+            return Object.assign({}, block, { source: result.source });
+          });
+        }
+        if (norm.type === 'file') {
+          if (official) {
+            if (JSON.stringify(block.source || {}) !== JSON.stringify({ type: 'file', file_id: norm.file_id })) changed = true;
+            return Object.assign({}, block, { source: { type: 'file', file_id: norm.file_id } });
+          }
+          return self.loadFileRecord(norm.file_id).then(function (rec) {
+            if (!rec) throw self._attachmentError(meta.name || norm.file_id);
+            if (typeof rec.text === 'string') {
+              changed = true;
+              return { type: 'text', text: '【附件：' + (rec.name || meta.name || norm.file_id) + '】\n' + rec.text + (rec.truncated ? '\n（正文过长，已截断）' : '') };
+            }
+            changed = true;
+            return { type: 'text', text: '【附件：' + (rec.name || meta.name || norm.file_id) + '，当前模型无法读取该类型文件的内容，已忽略】' };
+          });
+        }
+        return block;
+      });
+      return Promise.all(content).then(function (blocks) {
+        return Object.assign({}, m, { content: blocks });
+      });
+    });
+    var nextMessages = await Promise.all(messages);
+    return { body: Object.assign({}, body, { messages: nextMessages }), changed: changed };
+  },
+  _prepareOfficialRequestBody: async function (body, originalText) {
+    var target = this.fullUrl() || (this.DEFAULT_BASE.replace(/\/+$/, '') + '/messages');
+    var reconstructed = await this._reconstructBodyAttachments(body);
+    var prepared = await this.prepareAttachmentsForTarget(reconstructed.body, target, reconstructed.metadata);
+    var changed = reconstructed.changed || prepared.changed;
+    return {
+      body: prepared.body,
+      text: changed ? JSON.stringify(prepared.body) : originalText,
+      changed: changed
+    };
   },
 
   // 注意：配置值不一定是字符串（如 demoCtxLimit 默认是数字 128000），
@@ -2377,12 +3016,19 @@ var DemoApi = {
   patchFetch: function () {
     var self = this;
     var win = (typeof pageWindow === 'function') ? pageWindow() : window;
-    if (!win.fetch || typeof Request === 'undefined' || typeof Headers === 'undefined') return;
-    if (win.__dcpFetchPatched) return;
+    if (!win.fetch || typeof Request === 'undefined' || typeof Headers === 'undefined') return false;
+    // 身份守卫：只认「当前 win.fetch 仍是我们安装的那一份」。页面/其它脚本
+    // 替换 fetch 后，再次调用 patchFetch() 会在新函数外补一层，而不是被旧
+    // __dcpFetchPatched 布尔值永久挡住。每层 wrapper 闭包保留自己的 original。
+    if (win.__dcpFetchWrapper === win.fetch) return false;
     var orig = win.fetch;
-    DemoApi._origFetch = orig;
-    win.__dcpFetchPatched = true;
-    win.fetch = function (input, init) {
+    if (orig && orig.__dcpFetchWrapper) {
+      win.__dcpFetchWrapper = orig;
+      win.__dcpFetchPatched = true;
+      this._origFetch = orig.__dcpOriginalFetch || orig;
+      return false;
+    }
+    var wrapper = function (input, init) {
       var fetchSelf = this;
       var req;
       try { req = new Request(input, init); }
@@ -2399,11 +3045,21 @@ var DemoApi = {
         try { body = JSON.parse(text); }
         catch (e) { return self._nativeFetch(orig, fetchSelf, req, true, false); }
         if (!self._isOfficialMessageBody(body)) return self._nativeFetch(orig, fetchSelf, req, true, false);
-        return self._rewriteAndFetch(orig, fetchSelf, req, text, body);
+        return self._prepareOfficialRequestBody(body, text).then(function (prepared) {
+          return self._rewriteAndFetch(orig, fetchSelf, req, prepared.text, prepared.body, prepared.changed);
+        });
       }, function () {
         return self._nativeFetch(orig, fetchSelf, req, true, false);
       });
     };
+    wrapper.__dcpFetchWrapper = true;
+    wrapper.__dcpOriginalFetch = orig;
+    wrapper._dcpOriginalFetch = orig;
+    win.fetch = wrapper;
+    win.__dcpFetchWrapper = wrapper;
+    win.__dcpFetchPatched = true;
+    this._origFetch = orig;
+    return true;
   },
 
   _isOfficialRequest: function (req, path) {
@@ -2439,7 +3095,7 @@ var DemoApi = {
       throw e;
     }
   },
-  _rewriteAndFetch: function (orig, selfArg, req, text, body) {
+  _rewriteAndFetch: function (orig, selfArg, req, text, body, bodyChanged) {
     var base = this.base() || this.DEFAULT_BASE;
     var officialEndpoint = this.isOfficialEndpoint(base);
     var key = this.cfg('key');
@@ -2452,7 +3108,7 @@ var DemoApi = {
     catch (e) { return Promise.reject(new Error('Invalid API endpoint URL')); }
 
     var model = this.cfg('model');
-    if (!key && !model && full === req.url) return this._nativeFetch(orig, selfArg, req, true, false);
+    if (!key && !model && full === req.url && !bodyChanged) return this._nativeFetch(orig, selfArg, req, true, false);
 
     var headers = new Headers(req.headers);
     var origDsKey = headers.get('x-api-key') || '';
@@ -3147,7 +3803,9 @@ var DemoApi = {
     el.appendChild(host);
   },
 
-  init: function () {
+  initEarly: function () {
+    if (this._earlyInited) return true;
+    this._earlyInited = true;
     var self = this;
     // 共存保护：若同页还装着 deepseek-enhance 且它开着自定义模型（demoCustom），
     // 那份补丁已经在管 fetch 了——两个脚本各打一层会互相绕开，表现为请求发两遍
@@ -3158,14 +3816,16 @@ var DemoApi = {
     // 注意：这里查的是对方脚本的全局 window.DSE（deepseek-enhance），不是本项目的 DCP
     if (window.DSE && window.DSE.modules && window.DSE.modules.antiRecall &&
         window.DSE.config && window.DSE.config.get('demoCustom')) {
+      this._standby = true;
       console.log('[DCP] 检测到 deepseek-enhance 已接管自定义模型，本脚本待机（在它里面关掉 demoCustom 即可由本脚本接管）');
-      return;
+      return true;
     }
     if (!this._fileConfigBound) {
       this._fileConfigBound = true;
       DCP.on('cfg:change', function (event) {
         if (!event) return;
-        if (event.path === '*' || (event.path === 'demoCustom' && !event.value)) self.clearFileCache();
+        // 关掉自定义模式只清热缓存；冷存储保留，重新开启后历史图片仍可重发。
+        if (event.path === '*' || (event.path === 'demoCustom' && !event.value)) self.clearFileCache(false);
       });
     }
     if (!this._keyWarningBound) {
@@ -3176,6 +3836,17 @@ var DemoApi = {
         Utils.toast(DCP.t('当前环境未检测到隔离存储，API Key 不会保存到页面存储，仅在当前页面会话内有效；刷新后需重新输入。'), 5000);
       });
     }
+    // document-start 唯一必须做的事：立刻接管页面 fetch，避免官网首轮上传/
+    // 消息请求发生在 DOMContentLoaded 之后、脚本 UI 尚未初始化时漏拦。
+    this.patchFetch();
+    return true;
+  },
+
+  initDOM: function () {
+    if (this._standby || this._domInited) return true;
+    this._domInited = true;
+    var self = this;
+    // 页面其它脚本可能在 DOM 就绪前后替换 fetch；这里按身份再补一次。
     this.patchFetch();
     this.fixFavicon();
     Utils.onReady(function () {
@@ -3188,10 +3859,19 @@ var DemoApi = {
       // ~310ms，反复开尤其明显）；节流前缘让弹窗 DOM 一就绪就注入，尾部再补
       // 一次兜底。已注入时 injectUI 是几个 querySelector 的早退，代价可忽略
       new MutationObserver(Utils.throttle(function () {
+        self.patchFetch();
         if (document.querySelector('[class*="dialogMain-"]')) self.injectUI();
         self.fixLogo();
       }, 100)).observe(document.body, { childList: true, subtree: true });
     });
+    return true;
+  },
+
+  // 兼容旧调用方；新的 document-start 入口应直接调用 initEarly()，DOM 就绪后
+  // 再调用 initDOM()。保留 init() 让尚未拆分的调用方继续工作。
+  init: function () {
+    this.initEarly();
+    this.initDOM();
   },
 
   // demo 页（cdn.deepseek.com/chat-demo）的 head 里没有任何 favicon 声明，
@@ -3391,9 +4071,9 @@ var DemoBridge = {
     (messages || []).forEach(function (m) {
       if (!m || !Array.isArray(m.content)) return;
       m.content.forEach(function (block) {
-        if (!block || (block.type !== 'document' && block.type !== 'image')) return;
+        if (!block || (block.type !== 'document' && block.type !== 'image' && block.type !== 'file')) return;
         var src = block.source || {};
-        var id = src.type === 'file' ? (src.file_id || src.fileId) : '';
+        var id = src.file_id || src.fileId;
         if (!id) return;
         id = String(id);
         if (seen[id]) return;
@@ -3404,7 +4084,15 @@ var DemoBridge = {
     return ids;
   },
 
-  buildOutbound: function (body, origHeaders) {
+  attachmentError: function (name) {
+    var error = new Error('附件「' + String(name || '未命名文件') + '」的原始数据不可用，请移除后重新添加附件再发送。');
+    error.code = 'ATTACHMENT_BYTES_UNAVAILABLE';
+    return error;
+  },
+
+  buildOutbound: function (body, origHeaders, options) {
+    var self = this;
+    options = options || {};
     var messages = [];
     var reminder = '';
     (body.messages || []).forEach(function (m) {
@@ -3427,33 +4115,57 @@ var DemoBridge = {
       if (!Array.isArray(m.content)) return m;
       var changed = false;
       var blocks = m.content.map(function (c) {
+        if (!c) return c;
+        var src = c.source || {};
+        var fileId = src.file_id || src.fileId || '';
         // 图片：DeepSeek 的 file 引用 → base64 内联。第三方端点只认 url/base64
         // （StepFun 实测报 source.type must be url or base64），本地文件又拿不到
-        // 公网 URL，只能走 base64——上传时 demoapi 已把图像数据按 file_id 记下
-        if (c && c.type === 'image' && c.source && c.source.type === 'file') {
-          changed = true;
-          var ir = fileTexts[c.source.file_id];
-          // 纯文本模型：不白发 base64（一张图几 MB，token 白烧且多半被拒），
-          // 换成一行说明让对话能继续
+        // 公网 URL，只能走 base64——上传时 demoapi 已把图像数据按 file_id 记下。
+        if (c.type === 'image') {
+          var ir = fileId ? fileTexts[fileId] : null;
           if (!DCP.config.get('demoMultimodal')) {
-            return { type: 'text', text: '【图片：' + ((ir && ir.name) || c.source.file_id || 'image') + '，当前模型不支持图片输入，已忽略】' };
+            changed = true;
+            return { type: 'text', text: '【图片：' + ((ir && ir.name) || fileId || 'image') + '，当前模型不支持图片输入，已忽略】' };
           }
-          var du = ir && ir.dataUrl;
-          if (du && du.indexOf('base64,') !== -1) {
-            var mt = ir.mediaType || du.slice(5, du.indexOf(';'));
-            return { type: 'image', source: { type: 'base64', media_type: mt, data: du.slice(du.indexOf('base64,') + 7) } };
+          if (fileId) {
+            changed = true;
+            var du = ir && ir.dataUrl;
+            if (du && du.indexOf('base64,') !== -1) {
+              var mt = ir.mediaType || du.slice(5, du.indexOf(';'));
+              return { type: 'image', source: { type: 'base64', media_type: mt, data: du.slice(du.indexOf('base64,') + 7) } };
+            }
+            if (options.allowPendingAttachments) {
+              return { type: 'text', text: '【图片：' + ((ir && ir.name) || fileId || 'image') + '，图像数据尚未读取完成，请重试发送】' };
+            }
+            throw self.attachmentError((ir && ir.name) || fileId);
           }
-          return { type: 'text', text: '【图片：' + ((ir && ir.name) || c.source.file_id || 'image') + '，图像数据尚未读取完成，请重试发送】' };
+          if (src.type === 'base64') {
+            var data = String(src.data || '');
+            if (/^data:/i.test(data)) {
+              var comma = data.indexOf(',');
+              var mt = (data.slice(5, comma).match(/^([^;]+)/) || [])[1] || src.media_type || 'image/png';
+              return { type: 'image', source: { type: 'base64', media_type: mt, data: data.slice(comma + 1) } };
+            }
+            return { type: 'image', source: { type: 'base64', media_type: src.media_type || src.mediaType || 'image/png', data: data } };
+          }
+          throw self.attachmentError(c.name || c.title || 'image');
         }
-        if (!c || c.type !== 'document' || !c.source || c.source.type !== 'file') return c;
+        if (c.type !== 'document' && c.type !== 'file') return c;
+        if (!fileId) return c;
         changed = true;
-        var rec = fileTexts[c.source.file_id];
-        var nm = (rec && rec.name) || c.source.file_id || 'file';
-        if (rec && typeof rec.text === 'string') {
+        var rec = fileTexts[fileId];
+        var nm = (rec && rec.name) || fileId || 'file';
+        if (!rec) {
+          if (options.allowPendingAttachments) {
+            return { type: 'text', text: '【附件：' + nm + '，附件数据尚未读取完成，请重试发送】' };
+          }
+          throw self.attachmentError(nm);
+        }
+        if (typeof rec.text === 'string') {
           return { type: 'text', text: '【附件：' + nm + '】\n' + rec.text + (rec.truncated ? '\n（正文过长，已截断）' : '') };
         }
         return { type: 'text', text: '【附件：' + nm + '，当前模型无法读取该类型文件的内容，已忽略】' };
-      });
+      }, self);
       return changed ? Object.assign({}, m, { content: blocks }) : m;
     });
     var system = typeof body.system === 'string' ? body.system : '';
@@ -3466,27 +4178,29 @@ var DemoBridge = {
       var p = reminder.split(',');
       system += '\n\n当前时间：' + (p[0] || '') + ' ' + (p[1] || '') + '；语言：' + (p[4] || '中文') + '；平台：' + (p[3] || 'Web') + '。';
     }
-    // 工具规程：两个工具是**配合**使用的，必须把分工写明白。此前只点名两个
-    // 工具名、不说怎么配合，模型会在思维链里把 read_url 当成"文本提到但函数
-    // 列表里没有"的东西、从而整轮不调用它（2026-11-18 用户实测反馈）——工具
-    // 本身两种模式都声明了，缺的是这段指引
-    system += '\n\n你可以使用 web_search / read_url 工具获取实时信息，结果会以 tool_result 返回。' +
-      '需要最新或外部信息时必须调用工具，不要凭空回答。两个工具配合使用：先用 web_search 找到相关网页，' +
-      '需要核实细节（日期、数字、原文表述）时再用 read_url 读取其中网页全文。' +
-      'web_search 的参数没有固定搭配，请按当前任务自主选择、灵活组合。';
-    var searchLimit = String(DCP.config.get('demoSearchLimit') || 'unlimited');
-    if (searchLimit === '1' || searchLimit === '2') {
-      system += '同一轮回答中 web_search 不超过 ' + searchLimit + ' 次，尽量一次搜准。';
-    } else {
-      system += '同一轮回答中的 web_search 次数不限制，可按任务需要持续检索。';
-    }
-    system += '调用工具前不要输出面向用户的文本。';
-    var tools = [
-      // web_search 的参数口径与 DeepSeek Search API 对齐（2026-11-19 按其文档补全）：
-      // query 1~128 字符且支持整套搜索语法；count 1~50 且**不影响费用**（按次计费，
-      // 填 50 和填 5 一个价）——此前只声明一个 query，模型既不知道能限定站点/语言/
-      // 时间，也没法多要结果，等于白放一半能力
-      { name: 'web_search',
+    // 官方“智能搜索”开关的真实语义在 request.tools 里：
+    //   关闭 → 只有 deepseek_read_url（可读用户给出的链接，不能主动搜索）
+    //   开启 → deepseek_read_url + deepseek_web_search
+    // 桥接必须按这份清单映射，不能自行补 web_search，否则按钮关了仍会搜索。
+    var officialTools = Array.isArray(body.tools) ? body.tools : [];
+    var officialToolNames = officialTools.map(function (tool) { return tool && tool.name; });
+    var allowSearch = officialToolNames.indexOf('deepseek_web_search') !== -1;
+    var allowRead = officialToolNames.indexOf('deepseek_read_url') !== -1;
+    var tools = [];
+    if (allowSearch) {
+      system += '\n\n你可以使用 web_search 工具搜索网页获取实时信息，结果会以 tool_result 返回。' +
+        '需要最新或外部信息时先调用 web_search，不要凭空回答。';
+      if (allowRead) {
+        system += '需要核实细节（日期、数字、原文表述）时，再用 read_url 读取搜索结果中的网页全文。';
+      }
+      system += 'web_search 的参数没有固定搭配，请按当前任务自主选择、灵活组合。';
+      var searchLimit = String(DCP.config.get('demoSearchLimit') || 'unlimited');
+      if (searchLimit === '1' || searchLimit === '2') {
+        system += '同一轮回答中 web_search 不超过 ' + searchLimit + ' 次，尽量一次搜准。';
+      } else {
+        system += '同一轮回答中的 web_search 次数不限制，可按任务需要持续检索。';
+      }
+      tools.push({ name: 'web_search',
         description: '搜索网页获取实时信息，返回标题/链接/摘要列表。需要最新或外部信息时先用本工具。' +
           'query 支持站点限定、排除、精确匹配、语言与时间范围等搜索语法，可按任务需要自主组合。',
         input_schema: {
@@ -3498,26 +4212,29 @@ var DemoBridge = {
             ori_question: { type: 'string', description: '触发本次搜索的用户原始问题，1~128 字符，能帮助搜索服务理解意图' }
           },
           required: ['query']
-        } }
-    ];
-    // read_url 两种模式都声明：native 走模型对话内的读网页工具；searchapi
-    // 直调独立 Fetch API（/v1/tools/fetch）
-    tools.push({ name: 'read_url', description: '读取指定网页的全文内容。搜索结果里需要核实细节（日期、数字、原文表述）时，用本工具打开对应链接。',
-      input_schema: { type: 'object', properties: { url: { type: 'string', description: '网页 URL' } }, required: ['url'] } });
+        } });
+    }
+    if (allowRead) {
+      if (!allowSearch) {
+        system += '\n\n你可以使用 read_url 工具读取用户提供的网页全文。只有用户给出链接或明确要求读取网页时才调用，不要主动搜索或编造链接。';
+      }
+      tools.push({ name: 'read_url', description: '读取指定网页的全文内容。搜索结果里需要核实细节（日期、数字、原文表述）时，用本工具打开对应链接。',
+        input_schema: { type: 'object', properties: { url: { type: 'string', description: '网页 URL' } }, required: ['url'] } });
+    }
+    if (tools.length) system += '调用工具前不要输出面向用户的文本。';
     var out = {
       model: (DCP.config.get('demoModel') || '').trim() || body.model,
       max_tokens: 8192,
       stream: true,
       system: system,
-      messages: messages,
-      tools: tools
+      messages: messages
     };
-    // 官方 demo 的思考开关是请求字段，不是 UI 状态。桥接此前把它当私有字段
-    // 剥掉，第三方模型因此可能不先思考，直接输出文本再调工具，块顺序与官方
-    // 不一致。思考开启时原样透传，保证与官方同一协议语义。
-    if (body.thinking === true || (body.thinking && body.thinking.type === 'enabled')) {
-      out.thinking = { type: 'enabled' };
-    }
+    if (tools.length) out.tools = tools;
+    // 官方 demo 的思考开关是请求字段，不是 UI 状态。开启时官方发
+    // {type:'enabled'}，关闭时也会显式发 {type:'disabled'}——不能省略，否则
+    // 某些第三方端点会按自己的默认值重新开启思考。这里原样透传官方字段。
+    if (body.thinking === true) out.thinking = { type: 'enabled' };
+    else if (body.thinking && typeof body.thinking === 'object') out.thinking = body.thinking;
     return { url: this.normUrl((DCP.config.get('demoEndpoint') || '').trim()), headers: this.keyHeader(origHeaders), body: out };
   },
 
@@ -4102,13 +4819,14 @@ var DemoBridge = {
       if (tps.timer) { clearInterval(tps.timer); tps.timer = null; }
       var t = tpsTarget();
       if (t) DCP.emit('tps:update', eventMeta({ tps: t.tps, tokens: t.tokens, elapsed: t.elapsed, estimated: t.estimated, final: true }));
-      DCP.emit('tps:idle', eventMeta());
+      DCP.emit('tps:idle', eventMeta({ state: state || 'stopped' }));
       DCP.emit('session:activity', eventMeta({ state: state || 'stopped' }));
     };
 
     // 先同步构造出站骨架并立刻返回合成 Response；会话恢复改为后台预检，
     // 不再让 IndexedDB 延迟官方加载态。
-    var outbound = this.buildOutbound(body, init.headers || {});
+    var outbound = this.buildOutbound(body, init.headers || {}, { allowPendingAttachments: true });
+    var thinkingEnabled = !!(outbound.body.thinking && outbound.body.thinking.type === 'enabled');
     self._firstUser = this.firstUserText(body.messages);
     var enc = new TextEncoder();
     var q = [], done = false, streamCtl = null, detached = false, consumerGone = false;
@@ -4192,6 +4910,17 @@ var DemoBridge = {
         delta: { stop_reason: 'max_tokens', stop_sequence: null }, usage: usage || {} }));
       push(self.sseEvent('message_stop', { type: 'message_stop' }));
       return true;
+    };
+    // 官方 demo 对“已有正文后断流”只展示 stopped/继续按钮，不会把上游
+    // error 的 message 渲染出来。这里必须把真实原因透到界面，否则用户只看到
+    // “已停止”却不知道是限流、超时还是网络断开。
+    var notifyFailure = function (message, kept) {
+      if (detached) return;
+      var detail = String(message || '模型连接中断').slice(0, 300);
+      var text = kept
+        ? DCP.t('连接中断：{message}。已保留生成内容，可点击继续生成', { message: detail })
+        : DCP.t('连接中断：{message}', { message: detail });
+      Utils.toast(text, kept ? 6500 : 5500);
     };
 
     // 切会话后官方 React reader 可能已经卸载，继续转发也不会落盘。这里始终
@@ -4392,7 +5121,7 @@ var DemoBridge = {
             : null;
           if (recovered && recovered.messages) {
             body = Object.assign({}, body, { messages: recovered.messages });
-            outbound = self.buildOutbound(body, init.headers || {});
+            outbound = self.buildOutbound(body, init.headers || {}, { allowPendingAttachments: true });
             self._firstUser = self.firstUserText(body.messages);
             console.log('[DCP] recovered interrupted bridge history', {
               sessionId: recovered.sessionId,
@@ -4495,6 +5224,7 @@ var DemoBridge = {
               }, {})
             });
             emitFailure('模型端点错误 ' + resp.status + '：' + String(em).slice(0, 200), usage);
+            notifyFailure('模型端点错误 ' + resp.status + '：' + String(em).slice(0, 300), false);
             finalize('error', hasVisibleContent ? 'done' : 'error', hasVisibleContent ? 'max_tokens' : null, true);
             return;
           }
@@ -4536,9 +5266,12 @@ var DemoBridge = {
               var b = { type: cb.type, raw: cb, index: nextIdx() };
               blocks.push(b); partial[b.index] = '';
               if (cb.type === 'text' || cb.type === 'thinking' || cb.type === 'tool_use') {
-                openBlocks[b.index] = true;
+                // 某些第三方端点会忽略 thinking:disabled，仍返回 thinking 块。
+                // 官方开关关闭时不向下游转发，避免界面出现推理文本。
+                var forwardBlock = cb.type !== 'thinking' || thinkingEnabled;
+                if (forwardBlock) openBlocks[b.index] = true;
                 if (cb.type === 'text' && cb.text) hasVisibleContent = true;
-                push(self.sseEvent('content_block_start', { type: 'content_block_start', index: b.index, content_block: cb }));
+                if (forwardBlock) push(self.sseEvent('content_block_start', { type: 'content_block_start', index: b.index, content_block: cb }));
               }
             } else if (j.type === 'content_block_delta') {
               var d = j.delta || {};
@@ -4554,6 +5287,7 @@ var DemoBridge = {
               }
               if (d.type === 'text_delta' || d.type === 'thinking_delta' || d.type === 'signature_delta') {
                 if (blk.type === 'tool_use') return;
+                if (blk.type === 'thinking' && !thinkingEnabled) return;
                 if (d.type === 'text_delta') {
                   tps.liveTokens += Utils.estimateTokens(d.text || '');
                   if (d.text) hasVisibleContent = true;
@@ -4567,7 +5301,9 @@ var DemoBridge = {
                 if (b2.type === 'tool_use') {
                   try { b2.raw.input = JSON.parse(partial[b2.index] || '{}'); } catch (e) { b2.raw.input = {}; }
                 }
-                push(self.sseEvent('content_block_stop', { type: 'content_block_stop', index: b2.index }));
+                if (b2.type !== 'thinking' || thinkingEnabled) {
+                  push(self.sseEvent('content_block_stop', { type: 'content_block_stop', index: b2.index }));
+                }
               }
             } else if (j.type === 'message_delta') {
               if (!j.delta || ['end_turn', 'max_tokens', 'tool_use', 'refusal'].indexOf(j.delta.stop_reason) === -1) {
@@ -4656,9 +5392,10 @@ var DemoBridge = {
           finalize('stopped', 'stopped', null, true);
           return;
         }
-        var kept = emitFailure(e && e.message || e, usage);
+        var detail = String(e && e.message || e).slice(0, 300);
+        var kept = emitFailure(detail, usage);
+        notifyFailure(detail, kept);
         if (kept) {
-          if (!detached) Utils.toast(DCP.t('连接中断，已保留生成内容，可点击继续生成'), 4200);
           console.warn('[DCP] stream interrupted; marked partial answer as max_tokens for continuation', e);
         }
         finalize('error', kept ? 'done' : 'error', kept ? 'max_tokens' : null, true);
@@ -4670,7 +5407,9 @@ var DemoBridge = {
         finalize('stopped', 'stopped', null, true);
         return;
       }
-      push(self.sseEvent('error', { type: 'error', error: { type: 'api_error', message: String(e && e.message || e).slice(0, 200) } }));
+      var detail = String(e && e.message || e).slice(0, 300);
+      push(self.sseEvent('error', { type: 'error', error: { type: 'api_error', message: detail } }));
+      notifyFailure(detail, false);
       finalize('error', 'error', null, true);
     });
 
@@ -4774,7 +5513,8 @@ var CtxRing = {
     this._last = used;
     this._data = isObj ? data : { used: used, input: used, cacheRead: 0, cacheCreate: 0, estSys: 0, estTool: 0, estMsg: used };
     if (this._data.sessionId) {
-      this._sessionId = this._data.sessionId;
+      // ctx:api 只携带请求发起时的会话信息，可用来保存占用快照；当前会话
+      // 身份仍由 SessionRuntime 的官方确认事件维护，绝不能在这里静默改写。
       var all = DCP.config.sessions();
       all[this._data.sessionId] = Object.assign({}, all[this._data.sessionId], this._data, { savedAt: Date.now() });
       // 只保留最近 100 个会话，避免 localStorage 无限增长。
@@ -4890,90 +5630,20 @@ var CtxRing = {
     return { used: 0, input: 0, cacheRead: 0, cacheCreate: 0, estSys: 0, estTool: 0, estMsg: 0, model: '', estimated: false };
   },
 
-  /* ---------- 会话切换感知：按官方 session ID 恢复本地占用 ----------
-   * demo 的会话 ID 只存在于 IndexedDB，URL/请求体都不带；DemoSearch.currentSession
-   * 会用 active 侧边栏项（收起时用标题 + 可见 user 文本）解析出稳定 ID。
-   * ctx:api 到来时按该 ID 写入 dcp_sessions_v1，切回时直接恢复。 */
-  hasSessionDom: function () {
-    var SEL = DCP.SEL || {};
-    if (SEL.chatTitle && document.querySelector(SEL.chatTitle)) return true;
-    if (SEL.sidebarItemActive && document.querySelector(SEL.sidebarItemActive)) return true;
-    return false;
-  },
-
-  resetForNewChat: function () {
-    // pointerdown 与 click 都会走到这里；已经清空时不要再次把 baseSid 覆盖。
-    if (this._newChatPending && this._sessionId === null) return;
-    // 新会话在 IndexedDB 落盘前没有稳定 ID。点击按钮后必须同步清空旧读数，
-    // 否则工具条重建时 MutationObserver 会先用 _data 重绘，短暂或持续显示
-    // 上一会话 token；随后异步 currentSession 也可能先读到尚未清除的旧 DOM。
-    this._syncToken = (this._syncToken || 0) + 1;
-    this._newChatPending = true;
-    this._newChatBaseSid = this._sessionId || null;
-    this._newChatDeadline = Date.now() + 5000;
-    this._sessionId = null;
-    this._last = 0;
-    this._data = this.emptyData();
-    var tracker = DCP.modules && DCP.modules.demoSearch;
-    if (tracker && typeof tracker.invalidateRequests === 'function') tracker.invalidateRequests();
-    DCP.emit('session:change', { sessionId: null });
-    this.update(this._data);
-    this.hidePanel();
-  },
-
-  syncSession: async function (force) {
-    var SEL = DCP.SEL || {};
-    var n = SEL.msg ? document.querySelectorAll(SEL.msg).length : 0;
-    if (n === this._msgCount && !force) return;
-    var prev = this._msgCount;
-    this._msgCount = n;
-    // 流式生成只会让消息数增加，此时不能拿旧快照覆盖刚收到的 usage。
-    if (prev != null && n > prev && !force) return;
-    var token = (this._syncToken || 0) + 1;
-    this._syncToken = token;
-    var search = DCP.modules && DCP.modules.demoSearch;
-    var session = search && typeof search.currentSession === 'function' ? await search.currentSession() : null;
-    if (token !== this._syncToken) return;
-    var sid = session && session.id;
-
-    // 新建会话后的前几次解析可能仍看到旧聊天 DOM/IndexedDB。只要结果还是
-    // 点击前的会话就保持空态，直到真正的新会话落盘；用户主动点其它会话时
-    // 监听器会清除该保护。
-    if (this._newChatPending && sid && sid === this._newChatBaseSid) {
-      if (Date.now() > this._newChatDeadline) this._newChatPending = false;
-      return;
-    }
-    if (this._newChatPending && !sid && this._sessionId === null) {
-      if (Date.now() > this._newChatDeadline) this._newChatPending = false;
-      return;
-    }
-    if (this._newChatPending && sid && sid !== this._newChatBaseSid) this._newChatPending = false;
-
-    if (sid && sid === this._sessionId) return;
-    if (sid !== this._sessionId) {
-      var tracker = DCP.modules && DCP.modules.demoSearch;
-      // 新会话首个请求发起时 IndexedDB 往往还没落盘，request 的 sessionId
-      // 可能暂时为 null，也可能已经解析出来但 ctxRing 自己还是 null。随后
-      // syncSession 识别出同一个会话属于身份补全，不是用户切会话，不能递增
-      // 纪元把该请求自己的 TPS/ctx 事件全部丢掉。
-      var completingRequest = !this._sessionId && !!sid && tracker && (
-        (typeof tracker.hasPendingRequestForSession === 'function' && tracker.hasPendingRequestForSession(sid)) ||
-        (typeof tracker.hasPendingAnonymousRequest === 'function' && tracker.hasPendingAnonymousRequest())
-      );
-      if (!completingRequest && tracker && typeof tracker.invalidateRequests === 'function') {
-        tracker.invalidateRequests();
-      }
-    }
-    this._sessionId = sid || null;
-    DCP.emit('session:change', { sessionId: this._sessionId });
-    var saved = sid && DCP.config.sessions()[sid];
+  /* ---------- 官方会话事件：只恢复快照，不拥有会话生命周期 ---------- */
+  restoreSession: function (sid) {
+    var next = sid ? String(sid) : null;
+    if (next === this._sessionId && this._sessionRestored) return;
+    this._sessionId = next;
+    this._sessionRestored = true;
+    var saved = next && DCP.config.sessions()[next];
     this.update(saved || this.emptyData());
     if (!saved) this.hidePanel();
   },
 
+
   init: function () {
     var self = this;
-    var SEL = DCP.SEL || {};
     // 精确触发：换会话时从工具条到 view 的整条输入子树都会被换掉（实测 5 层
     // 全灭、只剩聊天内容根节点存活）——所以把 childList 观察器绑在圆圈的**整条
     // 祖先链**上（最多 8 层）：任一层的子级变动都立刻检查，活着的那个层就会
@@ -5028,11 +5698,18 @@ var CtxRing = {
       // 首帧即显示（开着自定义模型时）
       self.update(self._data || self.emptyData());
       bindPrecise();
+      DCP.on('session:change', function (e) { self.restoreSession(e && e.sessionId); });
+      DCP.on('session:leave', function (e) { self.restoreSession(e && e.sessionId); });
+      var runtime = DCP.modules && DCP.modules.sessionRuntime;
+      if (runtime && typeof runtime.currentSessionId === 'function') self.restoreSession(runtime.currentSessionId());
       DCP.on('ctx:api', function (p) {
         if (!p || !(p.used > 0)) return;
         var tracker = DCP.modules && DCP.modules.demoSearch;
         if (p.requestId && tracker && typeof tracker.isRequestCurrent === 'function' &&
             !tracker.isRequestCurrent(p)) return;
+        var runtime = DCP.modules && DCP.modules.sessionRuntime;
+        var activeSid = runtime && typeof runtime.currentSessionId === 'function' ? runtime.currentSessionId() : null;
+        if (p.sessionId && activeSid && p.sessionId !== activeSid) return;
         self.update(p);
       });
       // 常驻显隐由「总开关 + 桥接是否活动」共同决定：关→隐藏；开且桥接在跑
@@ -5057,47 +5734,13 @@ var CtxRing = {
       // 防抖会被 DOM 变动不断重置，重建后圆圈迟迟不出现
       new MutationObserver(Utils.throttle(function () {
         if (!document.getElementById('dcp-ctx-ring')) {
-          // 官方切到新会话时会先拆掉旧工具条；此时若聊天标题/active 项也已
-          // 消失，就不能再拿旧 _data 补画，否则用户会看到上一会话 token。
-          if (!self.hasSessionDom() && self._sessionId) self.resetForNewChat();
-          else self.update(!self.hasSessionDom() ? self.emptyData() : (self._data || self.emptyData()));
+          // 当前数据已经由 SessionRuntime 的官方事件按会话恢复；工具条
+          // 重建时只补画，不再根据瞬时 DOM 缺失清空或猜测会话。
+          self.update(self._data || self.emptyData());
           bindPrecise();
           DCP.emit('toolbar:rebuild');
         }
-        // 消息数下降通常是切会话；点击监听覆盖“两条会话消息数相同”的情况。
-        self.syncSession(!self._sessionId && !!(SEL.msg && document.querySelector(SEL.msg)));
       }, 100)).observe(document.body, { childList: true, subtree: true });
-      // pointerdown 先于官方 click 处理：新建会话时在这一刻就清空，避免旧
-      // token 在 React 切换工具条的几十毫秒窗口里继续可见。
-      document.addEventListener('pointerdown', function (e) {
-        var t = e.target && e.target.closest ? e.target.closest('button[aria-label="开启新对话"]') : null;
-        if (t) self.resetForNewChat();
-      }, true);
-      document.addEventListener('click', function (e) {
-        var t = e.target && e.target.closest ? e.target.closest((DCP.SEL || {}).sidebarItem + ', button[aria-label="开启新对话"]') : null;
-        if (t) {
-          var isNewChat = !!(t.matches && t.matches('button[aria-label="开启新对话"]'));
-          if (isNewChat) {
-            // 先同步清空，再让异步解析去辨认真正的新会话；不能等 IndexedDB。
-            self.resetForNewChat();
-          } else {
-            self._newChatPending = false;
-          }
-          // 点击当前会话不应打断正在生成的数据；切到别的会话/新建会话必须在
-          // 异步 currentSession 解析前立刻递增纪元，拒绝上一请求的迟到事件。
-          var activeSel = (DCP.SEL || {}).sidebarItemActive;
-          var sameActive = !!(activeSel && t.matches && t.matches(activeSel));
-          if (!sameActive && !isNewChat) {
-            var tracker = DCP.modules && DCP.modules.demoSearch;
-            if (tracker && typeof tracker.invalidateRequests === 'function') tracker.invalidateRequests();
-            // 新会话 id 要等异步解析才有，这期间屏上已经是别的会话了——先通知
-            // 速率读数清空，别继续顶着旧会话的数字
-            DCP.emit('session:leave');
-          }
-          setTimeout(function () { self.syncSession(true); }, 0);
-        }
-      }, true);
-      self.syncSession(true);
     });
   }
 };
@@ -6074,7 +6717,7 @@ var DemoSearch = {
         if (!f) return;
         var mime = f.mimeType || f.type || '';
         add(f.isImage || /^image\//i.test(mime) ? 'image' : 'document',
-          f.name || f.filename || f.title, f.serverId || f.file_id || f.id, mime);
+          f.name || f.filename || f.title, f.serverId || f.file_id || f.fileId || f.id, mime);
       });
       // message.files 是官方会话对附件的权威清单；少数记录还会在 content
       // 里重复放 document/image block，再把两边叠加会虚增附件数量。
@@ -6465,7 +7108,7 @@ var DemoSearch = {
   // 请求前缀（所有 user/assistant 文本 + 附件特征）在 IndexedDB 中反查。
   // 必须全库唯一：重复提示词、同附件多会话或只能匹配后缀时一律返回 null，
   // 宁可放弃后台持久化，也不能把内容写进另一条会话。
-  findSessionByRequestMessages: async function (messages, startedAt) {
+  findSessionByRequestMessages: async function (messages, startedAt, allowMissingAttachments) {
     if (!Array.isArray(messages)) return null;
     var body = messages.filter(function (m) { return m && (m.role === 'user' || m.role === 'assistant'); });
     if (!body.length) return null;
@@ -6473,7 +7116,7 @@ var DemoSearch = {
     var matches = sessions.filter(function (s) {
       var chain = this.chain(s);
       if (chain.length < body.length) return false;
-      return this.matchBodyPrefix(chain, body) === body.length;
+      return this.matchBodyPrefix(chain, body, allowMissingAttachments) === body.length;
     }, this);
     return matches.length === 1 ? matches[0] : null;
   },
@@ -6482,22 +7125,87 @@ var DemoSearch = {
     return this.msgText(m);
   },
 
-  shapeCompatible: function (a, b, allowEmptyAssistant) {
+  shapeCompatible: function (a, b, allowEmptyAssistant, allowMissingAttachments) {
     if (!a || !b || a.role !== b.role) return false;
     var x = this.normalizeText(this.sessionRequestText(a));
     var y = this.normalizeText(this.requestText(b));
-    if (!this.attachmentsEqual(this.messageAttachments(a), this.messageAttachments(b), true)) return false;
+    var sessionAttachments = this.messageAttachments(a);
+    var requestAttachments = this.messageAttachments(b);
+    if (!this.attachmentsEqual(sessionAttachments, requestAttachments, true)) {
+      if (!allowMissingAttachments || requestAttachments.length) return false;
+    }
     if (x || y) return x === y;
     // 空 user 不能作为身份依据；空 assistant 只允许出现在已经匹配过的前缀之后，
     // 用于覆盖“继续生成”时请求体只带 assistant 前缀的形态。
     return !!(allowEmptyAssistant && a.role === 'assistant' && b.role === 'assistant');
   },
 
-  matchBodyPrefix: function (chain, bodyMessages) {
+  matchBodyPrefix: function (chain, bodyMessages, allowMissingAttachments) {
     var n = 0;
     while (n < chain.length && n < bodyMessages.length &&
-        this.shapeCompatible(chain[n], bodyMessages[n], n > 0)) n++;
+        this.shapeCompatible(chain[n], bodyMessages[n], n > 0, allowMissingAttachments)) n++;
     return n;
+  },
+
+  hasAttachmentBlocks: function (m) {
+    return !!(m && Array.isArray(m.content) && m.content.some(function (b) {
+      return b && (b.type === 'image' || b.type === 'document' || b.type === 'file');
+    }));
+  },
+
+  attachmentBlocksForMessage: function (m) {
+    var request = this.sessionToRequest(m);
+    if (!request || !Array.isArray(request.content)) return [];
+    return request.content.filter(function (b) {
+      return b && (b.type === 'image' || b.type === 'document') && b.source && b.source.file_id;
+    });
+  },
+
+  // 官方在编辑/重发时偶尔只发文本、把 message.files 里的附件块漏掉。这里用
+  // 同一会话的权威 files 索引补回 image/document block；正文仍以请求体为准，
+  // 因此用户编辑过文字也不会把旧正文覆盖回来。
+  reconstructRequestAttachments: function (bodyMessages, session) {
+    if (!Array.isArray(bodyMessages) || !session) {
+      return { messages: bodyMessages, changed: false, count: 0, metadata: this.dict() };
+    }
+    var chain = this.chain(session);
+    var conversationLength = bodyMessages.filter(function (m) {
+      return m && (m.role === 'user' || m.role === 'assistant');
+    }).length;
+    var out = bodyMessages.slice();
+    var metadata = this.dict();
+    var chainIndex = 0, conversationIndex = 0, count = 0;
+    for (var bi = 0; bi < bodyMessages.length; bi++) {
+      var bodyMessage = bodyMessages[bi];
+      if (!bodyMessage || (bodyMessage.role !== 'user' && bodyMessage.role !== 'assistant')) continue;
+      var isLast = conversationIndex === conversationLength - 1;
+      while (chainIndex < chain.length && chain[chainIndex].role !== bodyMessage.role) chainIndex++;
+      if (chainIndex >= chain.length) break;
+      var sessionMessage = chain[chainIndex];
+      if (!isLast) {
+        var sessionText = this.normalizeText(this.sessionRequestText(sessionMessage));
+        var requestText = this.normalizeText(this.requestText(bodyMessage));
+        if (sessionText && requestText && sessionText !== requestText) break;
+      }
+      if (bodyMessage.role === 'user' && !this.hasAttachmentBlocks(bodyMessage)) {
+        var blocks = this.attachmentBlocksForMessage(sessionMessage);
+        if (blocks.length) {
+          var content;
+          if (typeof bodyMessage.content === 'string') {
+            content = bodyMessage.content ? [{ type: 'text', text: bodyMessage.content }] : [];
+          } else if (Array.isArray(bodyMessage.content)) content = bodyMessage.content.slice();
+          else content = [];
+          out[bi] = { role: 'user', content: blocks.concat(content) };
+          this.messageAttachments(sessionMessage).forEach(function (a) {
+            if (a.id) metadata[a.id] = { name: a.name, mimeType: a.mimeType, type: a.type };
+          });
+          count++;
+        }
+      }
+      chainIndex++;
+      conversationIndex++;
+    }
+    return { messages: out, changed: count > 0, count: count, metadata: metadata };
   },
 
   hasBridgeBlocks: function (m) {
@@ -6532,9 +7240,10 @@ var DemoSearch = {
       if (files.length) {
         var content = files.map(function (f) {
           var image = !!f.isImage || /^image\//i.test(f.mimeType || f.type || '');
+          var fileId = f.serverId || f.file_id || f.fileId || f.id;
           return image
-            ? { type: 'image', source: { type: 'file', file_id: f.serverId || f.file_id || f.id } }
-            : { type: 'document', source: { type: 'file', file_id: f.serverId || f.file_id || f.id } };
+            ? { type: 'image', source: { type: 'file', file_id: fileId } }
+            : { type: 'document', source: { type: 'file', file_id: fileId } };
         });
         if (text) content.push({ type: 'text', text: text });
         return { role: 'user', content: content };
@@ -6753,6 +7462,242 @@ var DemoSearch = {
 };
 DCP.modules.demoSearch = DemoSearch;
 
+/* ===== modules/sessionruntime.js ===== */
+/* ============================================================
+ * modules/sessionruntime：官方 demo 会话身份的薄适配层
+ *
+ * 不猜 URL、不看 pointerdown、不按消息数判断切换。身份只来自官方
+ * DemoSearch.currentSession()/sidebarRowsWithIds()、官方 active 侧栏行/标题，
+ * 以及它们读取的 chat-demo IndexedDB。瞬时 DOM 缺失不会提交离开；新对话
+ * 需要官方信号连续稳定后才发 session:leave。
+ * ============================================================ */
+var SessionRuntime = {
+  TITLE_POLL_MS: 1500,
+  REFRESH_DEBOUNCE_MS: 60,
+  LEAVE_CONFIRM_MS: 1200,
+  NULL_SAMPLE_MIN: 2,
+
+  _sessionId: null,
+  _session: null,
+  _epoch: 0,
+  _inited: false,
+  _observer: null,
+  _pollTimer: null,
+  _refreshTimer: null,
+  _refreshToken: 0,
+  _lastSnapshot: null,
+  _nullSince: 0,
+  _nullSamples: 0,
+
+  currentSessionId: function () {
+    return this._sessionId || null;
+  },
+
+  currentSession: function () {
+    return this._session;
+  },
+
+  epoch: function () {
+    return this._epoch;
+  },
+
+  normalize: function (value) {
+    return String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+  },
+
+  activeRow: function () {
+    var SEL = DCP.SEL || {};
+    var row = null;
+    if (SEL.sidebarItemActive) {
+      row = DCP.qs ? DCP.qs(SEL.sidebarItemActive) : document.querySelector(SEL.sidebarItemActive);
+    }
+    if (row) return row;
+    var items = SEL.sidebarItem ? (DCP.qsa ? DCP.qsa(SEL.sidebarItem) : document.querySelectorAll(SEL.sidebarItem)) : [];
+    for (var i = 0; i < items.length; i++) {
+      if (/(^|\s)active-/.test(items[i].className || '')) return items[i];
+    }
+    return null;
+  },
+
+  titleText: function (row) {
+    var SEL = DCP.SEL || {};
+    var title = SEL.chatTitle ? document.querySelector(SEL.chatTitle) : null;
+    var text = this.normalize(title && title.textContent);
+    if (text || !row) return text;
+    var activeTitle = SEL.sidebarItemTitle ? row.querySelector(SEL.sidebarItemTitle) : null;
+    return this.normalize((activeTitle || row).textContent);
+  },
+
+  domSnapshot: function () {
+    var SEL = DCP.SEL || {};
+    var row = this.activeRow();
+    var users = SEL.userBubble ? document.querySelectorAll(SEL.userBubble).length : 0;
+    var messages = SEL.msg ? document.querySelectorAll(SEL.msg).length : 0;
+    return {
+      row: row,
+      title: this.titleText(row),
+      users: users,
+      messages: messages
+    };
+  },
+
+  sameSnapshot: function (a, b) {
+    return !!(a && b && a.row === b.row && a.title === b.title && a.users === b.users && a.messages === b.messages);
+  },
+
+  isConfirmedNewChatDom: function (snapshot) {
+    if (!snapshot || snapshot.row || snapshot.users || snapshot.messages) return false;
+    var title = this.normalize(snapshot.title).toLowerCase();
+    if (!title) return true;
+    return title === this.normalize(DCP.t('新对话')).toLowerCase() || title === 'new chat' || title === 'new conversation';
+  },
+
+  resetNullConfirmation: function () {
+    this._nullSince = 0;
+    this._nullSamples = 0;
+  },
+
+  commitSession: function (sid, session) {
+    sid = sid ? String(sid) : null;
+    if (!sid || sid === this._sessionId) {
+      if (sid) this._session = session || this._session;
+      this.resetNullConfirmation();
+      return false;
+    }
+    var previous = this._sessionId;
+    var search = DCP.modules && DCP.modules.demoSearch;
+    this._sessionId = sid;
+    this._session = session || null;
+    this._epoch += 1;
+    this.resetNullConfirmation();
+    // 首个身份补全不能打断刚刚发起的请求；只在已确认的会话之间切换时
+    // 推进 DemoSearch 的请求纪元。
+    if (previous && search && typeof search.invalidateRequests === 'function') search.invalidateRequests();
+    DCP.emit('session:change', { sessionId: sid, epoch: this._epoch });
+    return true;
+  },
+
+  commitLeave: function () {
+    if (!this._sessionId) {
+      this.resetNullConfirmation();
+      return false;
+    }
+    var search = DCP.modules && DCP.modules.demoSearch;
+    this._sessionId = null;
+    this._session = null;
+    this._epoch += 1;
+    this.resetNullConfirmation();
+    if (search && typeof search.invalidateRequests === 'function') search.invalidateRequests();
+    DCP.emit('session:leave', { sessionId: null, epoch: this._epoch });
+    return true;
+  },
+
+  refresh: async function () {
+    var search = DCP.modules && DCP.modules.demoSearch;
+    if (!search || typeof search.currentSession !== 'function') return false;
+    var token = ++this._refreshToken;
+    var before = this.domSnapshot();
+    var sessionPromise = Promise.resolve().then(function () { return search.currentSession(); });
+    var rowsPromise = typeof search.sidebarRowsWithIds === 'function'
+      ? Promise.resolve().then(function () { return search.sidebarRowsWithIds(); })
+      : Promise.resolve([]);
+    var result = await Promise.all([
+      sessionPromise.catch(function () { return null; }),
+      rowsPromise.catch(function () { return []; })
+    ]);
+    if (token !== this._refreshToken) return false;
+    var after = this.domSnapshot();
+    // 异步 IDB 读取期间官方已经切页：丢弃这次快照，马上按新 DOM 再解析。
+    if (!this.sameSnapshot(before, after)) {
+      this.scheduleRefresh(0);
+      return false;
+    }
+    this._lastSnapshot = after;
+    var session = result[0] || null;
+    var entries = result[1] || [];
+    var activeEntry = null;
+    for (var i = 0; i < entries.length; i++) {
+      if (entries[i] && entries[i].row === after.row) { activeEntry = entries[i]; break; }
+    }
+    var sid = session && session.id || activeEntry && activeEntry.sid || null;
+    if (sid) return this.commitSession(sid, session || (activeEntry && activeEntry.summary) || null);
+
+    // currentSession() 的 null 可能只是 SPA 切换中的瞬时状态。只有官方
+    // active 行/标题/消息区连续呈现欢迎页，才确认已经离开旧会话。
+    if (!this.isConfirmedNewChatDom(after)) {
+      this.resetNullConfirmation();
+      return false;
+    }
+    var now = Date.now();
+    if (!this._nullSince) this._nullSince = now;
+    this._nullSamples += 1;
+    if (this._sessionId && this._nullSamples >= this.NULL_SAMPLE_MIN &&
+        now - this._nullSince >= this.LEAVE_CONFIRM_MS) {
+      return this.commitLeave();
+    }
+    return false;
+  },
+
+  scheduleRefresh: function (delay) {
+    if (this._refreshTimer) clearTimeout(this._refreshTimer);
+    var self = this;
+    this._refreshTimer = setTimeout(function () {
+      self._refreshTimer = null;
+      self.refresh().catch(function () {});
+    }, delay == null ? this.REFRESH_DEBOUNCE_MS : Math.max(0, Number(delay) || 0));
+  },
+
+  startPolling: function () {
+    if (this._pollTimer) return;
+    var self = this;
+    this._pollTimer = setInterval(function () {
+      var snapshot = self.domSnapshot();
+      // SPA 可能原地改 title 文本而不产生 childList；低频官方标题轮询兜底。
+      if (!self.sameSnapshot(snapshot, self._lastSnapshot)) self.scheduleRefresh(0);
+    }, this.TITLE_POLL_MS);
+  },
+
+  bindDom: function () {
+    if (this._observer || !document.body || typeof MutationObserver === 'undefined') return;
+    var self = this;
+    var options = {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['class', 'aria-current']
+    };
+    if (DCP.ui && typeof DCP.ui.observeRelevant === 'function') {
+      this._observer = DCP.ui.observeRelevant(document.body, function () { self.scheduleRefresh(); }, options);
+    } else {
+      this._observer = new MutationObserver(function () { self.scheduleRefresh(); });
+      this._observer.observe(document.body, options);
+    }
+  },
+
+  init: function () {
+    if (this._inited) return true;
+    if (!document.body) return false;
+    this._inited = true;
+    this.bindDom();
+    this.startPolling();
+    this.scheduleRefresh(0);
+    return true;
+  },
+
+  destroy: function () {
+    this._refreshToken += 1;
+    if (this._observer) { try { this._observer.disconnect(); } catch (e) {} }
+    if (this._pollTimer) clearInterval(this._pollTimer);
+    if (this._refreshTimer) clearTimeout(this._refreshTimer);
+    this._observer = null;
+    this._pollTimer = null;
+    this._refreshTimer = null;
+    this._inited = false;
+  }
+};
+DCP.modules.sessionRuntime = SessionRuntime;
+
 /* ===== modules/sessionsync.js ===== */
 /* ============================================================
  * modules/sessionsync：跨标签会话同步 + 侧栏生成状态
@@ -6762,9 +7707,7 @@ DCP.modules.demoSearch = DemoSearch;
  *   - BroadcastChannel（不可用时 localStorage/storage）在标签间同步生成中 /
  *     完成 / 停止 / 已读；
  *   - 侧栏行右侧显示转圈或蓝点；
- *   - sessionStorage 记住当前会话，刷新后只恢复一次；
- *   - 后台标签正开着同一条会话时，远端完成后等 IDB 落盘，再自动重载一次
- *     并回到原会话。
+ *   - 当前会话只认 SessionRuntime 的官方确认事件，不自动重载、不合成点击恢复。
  *
  * 广播里没有消息正文，也没有 API Key。
  * ============================================================ */
@@ -6772,10 +7715,8 @@ var SessionSync = {
   CHANNEL: 'dcp-session-sync-v1',
   LS_KEY: 'dcp_session_sync_bus_v1',
   TAB_KEY: 'dcp_sync_tab_id',
-  ACTIVE_KEY: 'dcp_sync_active_sid',
   HEARTBEAT_MS: 5000,
   STALE_MS: 60000,
-  RESTORE_GRACE_MS: 1200,
   // 原生响应旁路读取不能无限占用 clone reader；空闲和总时长都有 deadline。
   NATIVE_IDLE_TIMEOUT_MS: 45000,
   NATIVE_OBSERVER_TIMEOUT_MS: 120000,
@@ -6799,16 +7740,47 @@ var SessionSync = {
   _lastInteractionAt: Date.now(),
   _remoteInteraction: Object.create(null),
   _seenBlur: false,
-  _pendingRestore: null,
-  _restoreStarted: false,
-  _restoreTimer: null,
-  _reloadScheduled: Object.create(null),
-  _reloadTimers: Object.create(null),
   _nativeRequests: Object.create(null),
   _styleInjected: false,
+  _unsubscribers: [],
+  _eventsBound: false,
+  _configOff: null,
 
   enabled: function () {
     return DCP.config.get('demoSessionSync') !== false;
+  },
+
+  listen: function (name, fn) {
+    var off = DCP.on(name, fn);
+    if (typeof off === 'function') {
+      this._unsubscribers.push(off);
+    } else if (typeof DCP.off === 'function') {
+      this._unsubscribers.push(function () { DCP.off(name, fn); });
+    }
+  },
+
+  unsubscribe: function () {
+    this._unsubscribers.splice(0).forEach(function (off) {
+      try { off(); } catch (e) {}
+    });
+    this._eventsBound = false;
+  },
+
+  bindEvents: function () {
+    if (this._eventsBound) return;
+    this._eventsBound = true;
+    var self = this;
+    this.listen('session:activity', function (p) { self.onActivity(p); });
+    this.listen('session:change', function (e) {
+      if (!e || !Object.prototype.hasOwnProperty.call(e, 'sessionId')) return;
+      self._activeSid = e.sessionId || null;
+      self.renderRows();
+    });
+    this.listen('session:leave', function (e) {
+      if (!e || !Object.prototype.hasOwnProperty.call(e, 'sessionId')) return;
+      self._activeSid = e.sessionId || null;
+      self.renderRows();
+    });
   },
 
   pageWin: function () {
@@ -6889,7 +7861,6 @@ var SessionSync = {
         if (sid && self.isBackground()) self._done[sid] = self._done[sid] || { at: msg.at };
       });
       this.renderRows();
-      this.tryRestore();
       return;
     }
     if (msg.type === 'activity') {
@@ -6912,7 +7883,6 @@ var SessionSync = {
     if (msg.type === 'bye') {
       this.removeTab(msg.tabId);
       this.renderRows();
-      this.tryRestore();
     }
   },
 
@@ -6983,10 +7953,6 @@ var SessionSync = {
     // 完成后把最新标题/排序摘要发给其它标签；IDB 落盘可能比事件晚一拍。
     if (state === 'done' && sid) {
       setTimeout(function () { self.publishSummary(sid); }, 900);
-      if (!local) this.scheduleReload(sid);
-      this.tryRestore();
-    } else if (!local && (state === 'stopped' || state === 'error')) {
-      this.tryRestore();
     }
   },
 
@@ -7012,7 +7978,7 @@ var SessionSync = {
       if (g.tabId === self._tabId) { g.lastSeen = now; return; }
       if (now - (g.lastSeen || 0) > self.STALE_MS) { delete self._generating[key]; changed = true; }
     });
-    if (changed) { this.renderRows(); this.tryRestore(); }
+    if (changed) this.renderRows();
   },
 
   /* ---------- 官方端点请求跟踪（桥接请求由 demobridge 直接发事件） ---------- */
@@ -7298,47 +8264,7 @@ var SessionSync = {
     return s || DCP.t('新对话');
   },
 
-  /* ---------- 刷新恢复与后台正文同步 ---------- */
-  hasUnfinished: function (session) {
-    var search = DCP.modules && DCP.modules.demoSearch;
-    if (!session || !search || typeof search.chain !== 'function') return false;
-    return search.chain(session).some(function (m) {
-      return m && m.role === 'assistant' && (m.status === 'pending' || m.status === 'streaming');
-    });
-  },
-
-  tryRestore: function () {
-    if (!this._enabled || this._restoreStarted || !this._pendingRestore) return;
-    var sid = this._pendingRestore;
-    if (this.generatingForSid(sid).length) return;
-    if (this._restoreTimer) return;
-    var self = this;
-    this._restoreTimer = setTimeout(async function () {
-      self._restoreTimer = null;
-      if (!self._enabled || self._restoreStarted || self._pendingRestore !== sid) return;
-      if (self.generatingForSid(sid).length) return;
-      var search = DCP.modules && DCP.modules.demoSearch;
-      var session = search && typeof search.readSession === 'function' ? await search.readSession(sid) : null;
-      if (!session) { self._pendingRestore = null; return; }
-      // 没有其它标签报告生成时，pending/streaming 是刷新留下的旧状态，可以打开；
-      // 有远端生成中则继续等，避免官网加载器把它误改成 stopped。
-      if (self.hasUnfinished(session) && Date.now() - (self._bootAt || 0) < self.RESTORE_GRACE_MS) {
-        self._restoreTimer = setTimeout(function () { self.tryRestore(); }, self.RESTORE_GRACE_MS);
-        return;
-      }
-      await self.openSessionById(sid);
-      if (!self._restoreStarted && self._pendingRestore === sid) {
-        self._restoreAttempts = (self._restoreAttempts || 0) + 1;
-        if (self._restoreAttempts < 6) {
-          self._restoreTimer = setTimeout(function () { self.tryRestore(); }, 300);
-        } else {
-          self._pendingRestore = null;
-          self._restoreStarted = true;
-        }
-      }
-    }, 120);
-  },
-
+  /* ---------- 显式导航：只供搜索/用户操作调用，不做自动恢复 ---------- */
   openSessionById: async function (sid) {
     var SEL = DCP.SEL || {}, self = this;
     var rows = await Utils.waitFor(function () {
@@ -7369,12 +8295,11 @@ var SessionSync = {
     Utils.realClick(hit.row);
     var opened = await Utils.waitFor(function () {
       var active = document.querySelector(SEL.sidebarItemActive);
-      return active && (active.__dcpSessionId || active.getAttribute('data-dcp-session-id')) === sid;
+      if (active && (active.__dcpSessionId || active.getAttribute('data-dcp-session-id')) === sid) return true;
+      var runtime = DCP.modules && DCP.modules.sessionRuntime;
+      return !!(runtime && typeof runtime.currentSessionId === 'function' && runtime.currentSessionId() === sid);
     }, 2000, 100);
-    if (!opened) return false;
-    this._restoreStarted = true;
-    this._pendingRestore = null;
-    return true;
+    return !!opened;
   },
 
   isBackground: function () {
@@ -7390,70 +8315,6 @@ var SessionSync = {
     return newest > this._lastInteractionAt + 500;
   },
 
-  scheduleReload: function (sid) {
-    if (!sid || sid !== this._activeSid || this._reloadScheduled[sid]) return;
-    if (!this.isBackground()) return;
-    if (this.localGenerating() || this.generatingForSid(sid).length) return;
-    var ta = document.querySelector((DCP.SEL || {}).textarea || 'textarea');
-    if (ta && String(ta.value || '').trim()) return;
-    var self = this;
-    this._reloadScheduled[sid] = true;
-    var timer = setTimeout(async function () {
-      var reloading = false;
-      try {
-        var ok = await self.waitForSessionSettled(sid, 5000);
-        if (!ok) return;
-        if (self._activeSid !== sid || self.localGenerating() || self.generatingForSid(sid).length) return;
-        if (!self.isBackground()) return;
-        var ta2 = document.querySelector((DCP.SEL || {}).textarea || 'textarea');
-        if (ta2 && String(ta2.value || '').trim()) return;
-        try { self.pageWin().sessionStorage.setItem(self.ACTIVE_KEY, sid); } catch (e) {}
-        reloading = true;
-        location.reload();
-      } finally {
-        // 已发起重载时保留标记到页面卸载，防止重复完成事件再排一次。
-        if (!reloading) {
-          delete self._reloadScheduled[sid];
-          delete self._reloadTimers[sid];
-        }
-      }
-    }, 500);
-    this._reloadTimers[sid] = timer;
-  },
-
-  waitForSessionSettled: function (sid, timeout) {
-    var self = this, start = Date.now();
-    return new Promise(function (resolve) {
-      (async function tick() {
-        var search = DCP.modules && DCP.modules.demoSearch;
-        var session = search && typeof search.readSession === 'function' ? await search.readSession(sid) : null;
-        if (session) {
-          var chain = search.chain(session);
-          var last = chain.slice().reverse().find(function (m) { return m && m.role === 'assistant'; });
-          if (last && last.status === 'done') return resolve(true);
-        }
-        if (Date.now() - start >= timeout) return resolve(false);
-        setTimeout(tick, 250);
-      })();
-    });
-  },
-
-  readActiveSid: function () {
-    try { return this.pageWin().sessionStorage.getItem(this.ACTIVE_KEY) || ''; } catch (e) { return ''; }
-  },
-
-  restoreOnce: function () {
-    if (this._restoreStarted || this._pendingRestore) return;
-    var sid = this._bootActiveSid || this.readActiveSid();
-    this._bootActiveSid = '';
-    if (!sid) return;
-    // 先消费标记：无论恢复成功与否，本次加载只尝试一次。
-    try { this.pageWin().sessionStorage.removeItem(this.ACTIVE_KEY); } catch (e) {}
-    this._pendingRestore = sid;
-    this._restoreAttempts = 0;
-    this.tryRestore();
-  },
-
   bye: function () {
     if (!this._enabled) return;
     this.send({ type: 'bye' });
@@ -7466,7 +8327,6 @@ var SessionSync = {
       if (!this.enabled()) return;
       this._enabled = true;
       this._booted = true;
-      this._bootAt = Date.now();
       this.injectStyle();
       this.connect();
       this.bindDom();
@@ -7476,7 +8336,6 @@ var SessionSync = {
       }
       this.refreshRows();
       this.send({ type: 'hello', activeSid: this._activeSid });
-      this.restoreOnce();
       this._heartbeat = setInterval(function () {
         if (!this._enabled) return;
         this.expireStale();
@@ -7488,6 +8347,7 @@ var SessionSync = {
 
   disable: function () {
     this._enabled = false;
+    this.unsubscribe();
     this.disconnect();
     if (this._observer) { try { this._observer.disconnect(); } catch (e) {} this._observer = null; }
     if (this._onRowClick) { document.removeEventListener('click', this._onRowClick, true); this._onRowClick = null; }
@@ -7504,13 +8364,7 @@ var SessionSync = {
     }
     if (this._rowTimer) { clearTimeout(this._rowTimer); this._rowTimer = null; }
     if (this._heartbeat) { clearInterval(this._heartbeat); this._heartbeat = null; }
-    if (this._restoreTimer) { clearTimeout(this._restoreTimer); this._restoreTimer = null; }
     var self = this;
-    Object.keys(this._reloadTimers).forEach(function (sid) {
-      clearTimeout(self._reloadTimers[sid]);
-      delete self._reloadTimers[sid];
-      delete self._reloadScheduled[sid];
-    });
     Object.keys(this._nativeRequests).forEach(function (id) {
       var search = DCP.modules && DCP.modules.demoSearch;
       if (search && typeof search.finishRequest === 'function') search.finishRequest(id);
@@ -7519,8 +8373,6 @@ var SessionSync = {
     this._generating = Object.create(null);
     this._done = Object.create(null);
     this._remoteInteraction = Object.create(null);
-    this._reloadScheduled = Object.create(null);
-    this._reloadTimers = Object.create(null);
     this._nativeRequests = Object.create(null);
     var SEL = DCP.SEL || {};
     var rows = SEL.sidebarItem ? document.querySelectorAll(SEL.sidebarItem) : [];
@@ -7532,28 +8384,20 @@ var SessionSync = {
 
   init: function () {
     var self = this;
-    // ctxRing 的首次 syncSession 可能先发出 null 并清掉存储；在监听事件之前
-    // 先把本次加载要恢复的会话 ID 捕获下来。
-    this._bootActiveSid = this.readActiveSid();
+    this.bindEvents();
     Utils.onReady(function () { self.bootOnce(); });
-    DCP.on('session:activity', function (p) { self.onActivity(p); });
-    DCP.on('session:change', function (e) {
-      self._activeSid = (e && e.sessionId) || null;
-      try {
-        if (self._activeSid) self.pageWin().sessionStorage.setItem(self.ACTIVE_KEY, self._activeSid);
-        else self.pageWin().sessionStorage.removeItem(self.ACTIVE_KEY);
-      } catch (err) {}
-      self.renderRows();
-    });
-    DCP.on('cfg:change', function (e) {
-      if (!e || e.path !== 'demoSessionSync') return;
-      if (e.value === false) self.disable();
-      else if (!self._enabled) {
-        // 配置里重新打开：复用已有事件订阅，只重建通信与 DOM 观察器。
-        self._bootPromise = null;
-        self.bootOnce();
-      }
-    });
+    if (!this._configOff) {
+      this._configOff = DCP.on('cfg:change', function (e) {
+        if (!e || e.path !== 'demoSessionSync') return;
+        if (e.value === false) self.disable();
+        else if (!self._enabled) {
+          // 配置里重新打开：重建通信与 DOM 观察器，并恢复规范会话事件订阅。
+          self._bootPromise = null;
+          self.bindEvents();
+          self.bootOnce();
+        }
+      });
+    }
   }
 };
 DCP.modules.sessionSync = SessionSync;
@@ -7577,12 +8421,17 @@ var ThinkTimer = {
   _blockStart: 0,
   _sawStop: false,
   _requestId: null,
+  _finishedRequestId: null,
   _sessionId: null,
   _epoch: null,
   _minEpoch: null,
 
   liveText: function (sec) {
     return DCP.t('正在思考（用时 {n} 秒）', { n: sec });
+  },
+
+  stoppedText: function (sec) {
+    return DCP.t('已停止（用时 {n} 秒）', { n: sec });
   },
 
   reset: function () {
@@ -7592,10 +8441,7 @@ var ThinkTimer = {
     this._blockStart = 0;
     this._sawStop = false;
     this._requestId = null;
-  },
-
-  stop: function () {
-    this.reset();
+    this._finishedRequestId = null;
   },
 
   // epoch 由 DemoSearch 在切会话时递增。session:change 后先记住旧 epoch，
@@ -7619,12 +8465,17 @@ var ThinkTimer = {
     meta = meta || {};
     if (!this.acceptsEpoch(meta)) return false;
     if (meta.sessionId && this._sessionId && meta.sessionId !== this._sessionId) return false;
-    if (meta.requestId && this._requestId && meta.requestId !== this._requestId) this.reset();
+    if (meta.requestId) {
+      // 同一请求的迟到 start 不能把已冻结的思考时长重新归零。
+      if (meta.requestId === this._requestId && meta.requestId === this._finishedRequestId && !this._active) return false;
+      if (this._requestId && meta.requestId !== this._requestId) this.reset();
+    }
     if (meta.epoch != null) this._epoch = meta.epoch;
     this._minEpoch = null;
     if (meta.requestId) this._requestId = meta.requestId;
     if (meta.sessionId) this._sessionId = meta.sessionId;
     if (this._active) return true;
+    this._finishedRequestId = null;
     this._active = true;
     this._start = Date.now();
     this._block = null;
@@ -7645,12 +8496,54 @@ var ThinkTimer = {
     return blocks.length ? blocks[blocks.length - 1] : null;
   },
 
+  titleText: function (block) {
+    if (!block) return null;
+    var header = block.querySelector((DCP.SEL || {}).thinkHeader || '.title-_3d93a');
+    return header && header.querySelector('[class*="titleText-"]');
+  },
+
   stopButton: function () {
     var btns = document.querySelectorAll('button');
     for (var i = 0; i < btns.length; i++) {
       if ((btns[i].getAttribute('aria-label') || '').trim() === '停止生成') return btns[i];
     }
     return null;
+  },
+
+  writeStopped: function (block, sec, requestId) {
+    if (!block || (requestId && this._requestId !== requestId)) return;
+    var text = this.titleText(block);
+    if (!text) return;
+    var cur = String(text.textContent || '').trim();
+    // 只接管官方“正在思考 / 已停止”这两种状态；正常完成的“已思考”不碰。
+    if (cur === '正在思考' || cur.indexOf('正在思考（用时') === 0 ||
+        cur === '已停止' || cur.indexOf('已停止（用时') === 0) {
+      if (Utils.setTextIfChanged) Utils.setTextIfChanged(text, this.stoppedText(sec));
+      else text.textContent = this.stoppedText(sec);
+    }
+  },
+
+  // 异常中断和用户停止都只冻结计时，不清掉已累计的时长；只有新请求或
+  // 会话切换才 reset。这样官方随后把标题渲染成“已停止”时，我们还能把
+  // 实际思考秒数补回去，而不是让计时器看起来重置。
+  finish: function (state) {
+    if (!this._active) return;
+    var requestId = this._requestId;
+    var block = this._block || this.latestBlock();
+    var sec = Math.max(0, Math.floor((Date.now() - (this._blockStart || this._start)) / 1000));
+    this._active = false;
+    if (this._timer) { clearInterval(this._timer); this._timer = null; }
+    this._finishedRequestId = requestId;
+    if (state === 'error' || state === 'stopped') {
+      this.writeStopped(block, sec, requestId);
+      // 官方 React 可能在事件结束后才把“正在思考”改成“已停止”，再补一次。
+      var self = this;
+      setTimeout(function () { self.writeStopped(block, sec, requestId); }, 80);
+    }
+  },
+
+  stop: function () {
+    this.finish('stopped');
   },
 
   tick: function () {
@@ -7668,8 +8561,7 @@ var ThinkTimer = {
         // 工具轮的新思考块从它自己出现时重新计时，与官方每块独立计时一致。
         this._blockStart = (this._blockStart === 0 && Date.now() - this._start < 2000) ? this._start : Date.now();
       }
-      var title = block.querySelector((DCP.SEL || {}).thinkHeader || '.title-_3d93a');
-      var text = title && title.querySelector('[class*="titleText-"]');
+      var text = this.titleText(block);
       if (text) {
         var cur = String(text.textContent || '').trim();
         // 官方最终文案或停止文案出现后不再覆盖，交还给官网。
@@ -7681,10 +8573,11 @@ var ThinkTimer = {
       }
     }
 
-    // 停止按钮出现过又消失，说明本轮生成结束；网络异常也会走这里。
-    if (this._sawStop && !stop) { this.stop(); return; }
+    // 停止按钮出现过又消失，说明本轮生成结束；错误路径由带 state 的
+    // tps:idle / session:activity 优先收口，这里只兜正常完成。
+    if (this._sawStop && !stop) { this.finish('done'); return; }
     // 空发送/极早失败：5 秒内既没进入生成态也没出现思考块，放弃计时。
-    if (!this._sawStop && !block && Date.now() - this._start > 5000) this.stop();
+    if (!this._sawStop && !block && Date.now() - this._start > 5000) this.finish('done');
   },
 
   onSendKey: function (e) {
@@ -7700,7 +8593,7 @@ var ThinkTimer = {
     var btn = e.target.closest('button');
     if (!btn) return;
     var aria = btn.getAttribute('aria-label') || '';
-    if (aria === '停止生成') { this.stop(); return; }
+    if (aria === '停止生成') { this.finish('stopped'); return; }
     if (aria === '发送' || /sendButton-/.test(btn.className || '')) this.start();
   },
 
@@ -7716,7 +8609,7 @@ var ThinkTimer = {
   onActivity: function (p) {
     if (!p) return;
     if (p.state === 'generating') this.start(p);
-    else if (this._active && this.matches(p)) this.stop();
+    else this.finish(p.state);
   },
 
   onTpsStart: function (p) {
@@ -7724,7 +8617,7 @@ var ThinkTimer = {
   },
 
   onTpsIdle: function (p) {
-    if (this._active && this.matches(p)) this.stop();
+    if (this._active && this.matches(p)) this.finish(p && p.state || 'done');
   },
 
   init: function () {
@@ -9256,6 +10149,333 @@ DCP.modules.preview = Preview;
 
 /* ===== modules/demopastetxt.js ===== */
 /* ============================================================
+ * OfficialUpload：把本地 File/Blob 交回官网隐藏 input 的上传管线
+ *
+ * 不手搓 multipart、不伪造上传接口、不注入自定义上传 UI。这里只负责：
+ *   1. 按 accept（image/* 或 .txt）选官方隐藏 input；
+ *   2. DataTransfer + change 触发官网 itself 的上传；
+ *   3. 等官方附件卡 / Files API 返回的 file_id；
+ *   4. 从官方卡片或 blob:/data: URL 恢复正文，供编辑重发使用。
+ * ============================================================ */
+var OfficialUpload = {
+  POLL_MS: 50,
+  TIMEOUT_MS: 8000,
+
+  qsa: function (selector, root) {
+    root = root || document;
+    if (DCP.qsa) return DCP.qsa(selector, root);
+    return root.querySelectorAll ? Array.prototype.slice.call(root.querySelectorAll(selector)) : [];
+  },
+  acceptMatches: function (actual, wanted) {
+    var tokens = String(actual || '').toLowerCase().split(',').map(function (v) { return v.trim(); }).filter(Boolean);
+    wanted = String(wanted || '').toLowerCase();
+    if (wanted === 'image/*') {
+      return tokens.some(function (token) {
+        return token === 'image/*' || /^image\//.test(token) ||
+          /^\.(?:png|jpe?g|gif|webp|bmp|avif|svg|svgz|ico|tiff?|apng|jfif)$/.test(token);
+      });
+    }
+    if (wanted === '.txt') return tokens.indexOf('.txt') !== -1 || tokens.indexOf('text/plain') !== -1;
+    return tokens.indexOf(wanted) !== -1;
+  },
+  findInput: function (accept) {
+    var inputs = this.qsa('input[type="file"]');
+    for (var i = 0; i < inputs.length; i++) {
+      var input = inputs[i];
+      if (input.disabled) continue;
+      if (this.acceptMatches(input.accept, accept)) return input;
+    }
+    return null;
+  },
+  findComposer: function (input) {
+    var node = input;
+    while (node && node !== document.body) {
+      if (node.querySelector && node.querySelector('textarea')) return node;
+      node = node.parentElement;
+    }
+    return null;
+  },
+  cardList: function (composer) {
+    if (!composer) return [];
+    var cards = [];
+    if (DCP.qsa) cards = this.qsa('fileCard', composer);
+    if (!cards.length && composer.querySelectorAll) {
+      cards = Array.prototype.slice.call(composer.querySelectorAll('[class*="card-"][title], [data-file-card]'));
+    }
+    return cards.filter(function (card) {
+      return !!(card.querySelector && (card.querySelector('button') || card.querySelector('a[download]') || card.querySelector('img')));
+    });
+  },
+  cardName: function (card) {
+    if (!card) return '';
+    var link = card.querySelector ? card.querySelector('a[download]') : null;
+    return String(card.getAttribute('title') || card.getAttribute('data-file-name') ||
+      (link && link.getAttribute('download')) || card.getAttribute('aria-label') || '').trim();
+  },
+  cardFileId: function (card) {
+    if (!card) return '';
+    var attrs = ['data-file-id', 'data-fileId', 'data-server-id', 'data-id'];
+    for (var i = 0; i < attrs.length; i++) {
+      var value = card.getAttribute && card.getAttribute(attrs[i]);
+      if (value) return String(value);
+    }
+    var link = card.querySelector ? card.querySelector('a[href]') : null;
+    var href = link && (link.getAttribute('href') || link.href) || '';
+    var match = /\/files\/([^/?#]+)/.exec(href) || /[?&](?:file_id|fileId)=([^&#]+)/.exec(href);
+    return match ? decodeURIComponent(match[1]) : '';
+  },
+  cardBlobUrl: function (card) {
+    if (!card) return '';
+    var nodes = [];
+    if (card.querySelectorAll) nodes = Array.prototype.slice.call(card.querySelectorAll('img[src], a[href], source[src]'));
+    for (var i = 0; i < nodes.length; i++) {
+      var url = nodes[i].getAttribute('src') || nodes[i].getAttribute('href') || nodes[i].src || nodes[i].href || '';
+      if (/^blob:/i.test(url)) return url;
+    }
+    var attr = card.getAttribute && (card.getAttribute('data-blob-url') || card.getAttribute('data-file-url'));
+    return attr && /^blob:/i.test(attr) ? attr : '';
+  },
+  cardMatchesFile: function (card, file) {
+    if (!card || !file) return false;
+    var name = this.cardName(card);
+    return !!name && name === String(file.name || '');
+  },
+  findCardForOperation: function (op) {
+    var cards = this.cardList(op.composer);
+    var matches = [];
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      if (op.beforeCards && op.beforeCards.has(card)) continue;
+      if (this.cardMatchesFile(card, op.file)) matches.push(card);
+    }
+    return matches.length ? matches[matches.length - 1] : null;
+  },
+  dispatchFile: function (input, file) {
+    try {
+      var dt = new DataTransfer();
+      dt.items.add(file);
+      input.files = dt.files;
+      var event = null;
+      if (input.ownerDocument && input.ownerDocument.defaultView && input.ownerDocument.defaultView.Event) {
+        event = new input.ownerDocument.defaultView.Event('change', { bubbles: true });
+      } else event = new Event('change', { bubbles: true });
+      input.dispatchEvent(event);
+      return true;
+    } catch (e) { return false; }
+  },
+  operationCurrent: function (op) {
+    if (!op || op.cancelled) return false;
+    if (typeof op.isCurrent === 'function') return op.isCurrent();
+    if (op.composer && op.composer.isConnected === false) return false;
+    if (op.input && op.input.isConnected === false) return false;
+    if (op.ta && op.ta.isConnected === false) return false;
+    return true;
+  },
+  feed: function (input, file, composer, op) {
+    op = op || {};
+    op.beforeCards = new Set(this.cardList(composer));
+    op.startedAt = op.startedAt || Date.now();
+    if (!this.dispatchFile(input, file)) return Promise.resolve({ ok: false, card: null, cancelled: false, error: 'feed_failed' });
+    var self = this;
+    return new Promise(function (resolve) {
+      var settled = false;
+      function finish(result) {
+        if (settled) return;
+        settled = true;
+        if (op.pollTimer) clearTimeout(op.pollTimer);
+        op.pollTimer = null;
+        op.resolveFeed = null;
+        resolve(result);
+      }
+      op.resolveFeed = finish;
+      (function poll() {
+        if (settled) return;
+        if (!self.operationCurrent(op)) return finish({ ok: false, card: null, cancelled: true });
+        var card = self.findCardForOperation(op);
+        if (card) return finish({ ok: true, card: card });
+        if (Date.now() - op.startedAt > (op.timeoutMs || self.TIMEOUT_MS)) return finish({ ok: false, card: null, cancelled: false, error: 'timeout' });
+        op.pollTimer = setTimeout(poll, op.pollMs || self.POLL_MS);
+      })();
+    });
+  },
+  findCardForSource: function (source, options) {
+    options = options || {};
+    if (typeof source === 'string') source = { url: source };
+    source = source || {};
+    var composer = options.composer || null;
+    if (!composer) {
+      var input = this.findInput(source.file_id ? 'image/*' : '.txt');
+      composer = input ? this.findComposer(input) : document;
+    }
+    var cards = this.cardList(composer);
+    var id = source.file_id || source.fileId || '';
+    var name = source.name || source.filename || '';
+    var url = source.url || source.src || source.href || '';
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      if (id && this.cardFileId(card) === String(id)) return card;
+      if (url && this.cardBlobUrl(card) === url) return card;
+      if (name && this.cardName(card) === String(name)) return card;
+    }
+    return !id && !name && !url && cards.length === 1 ? cards[0] : null;
+  },
+  recoverBlobFromCard: function (card) {
+    var url = this.cardBlobUrl(card);
+    return url ? this.recoverBlob(url) : Promise.resolve(null);
+  },
+  recoverBlob: function (source, options) {
+    options = options || {};
+    if (!source) return Promise.resolve(null);
+    if (typeof source !== 'string' && typeof source.size === 'number' && typeof source.arrayBuffer === 'function') {
+      return Promise.resolve(source);
+    }
+    if (typeof source === 'object') {
+      if (source.blob || source.file) return Promise.resolve(source.blob || source.file);
+      source = source.url || source.src || source.href || source.dataUrl || source.blobUrl || '';
+    }
+    source = String(source || '');
+    if (!source) return Promise.resolve(null);
+    if (/^data:/i.test(source)) return Promise.resolve(this.dataUrlToBlob(source));
+    var api = DCP.modules && DCP.modules.demoApi;
+    var fetchImpl = options.fetchImpl || (api && api._origFetch) || window.fetch;
+    if (typeof fetchImpl !== 'function') return Promise.reject(new Error('fetch unavailable'));
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = setTimeout(function () { if (controller) controller.abort(); }, options.timeoutMs || this.TIMEOUT_MS);
+    var init = controller ? { signal: controller.signal } : {};
+    return Promise.resolve().then(function () { return fetchImpl(source, init); }).then(function (resp) {
+      if (!resp || !resp.ok) throw new Error('blob fetch failed');
+      return resp.blob();
+    }).finally(function () { clearTimeout(timer); });
+  },
+  dataUrlToBlob: function (dataUrl) {
+    var api = DCP.modules && DCP.modules.demoApi;
+    if (api && typeof api._dataUrlToBlob === 'function') return api._dataUrlToBlob(dataUrl);
+    var match = /^data:([^,]*?),(.*)$/is.exec(String(dataUrl || ''));
+    if (!match || typeof Blob === 'undefined') return null;
+    var mime = String(match[1].split(';')[0] || 'application/octet-stream');
+    var bytes;
+    if (/;base64$/i.test(match[1])) {
+      var clean = match[2].replace(/\s+/g, '').replace(/=+$/, '');
+      bytes = [];
+      var acc = 0, bits = 0;
+      for (var i = 0; i < clean.length; i++) {
+        var value = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'.indexOf(clean[i]);
+        if (value < 0) continue;
+        acc = (acc << 6) | value; bits += 6;
+        if (bits >= 8) { bits -= 8; bytes.push((acc >> bits) & 255); }
+      }
+    } else {
+      var decoded = '';
+      try { decoded = typeof decodeURIComponent === 'function' ? decodeURIComponent(match[2]) : match[2]; } catch (e) { decoded = match[2]; }
+      bytes = [];
+      for (var j = 0; j < decoded.length; j++) bytes.push(decoded.charCodeAt(j) & 255);
+    }
+    var array = typeof Uint8Array !== 'undefined' ? new Uint8Array(bytes) : bytes;
+    return new Blob([array], { type: mime });
+  },
+  blobToDataUrl: function (blob) {
+    var api = DCP.modules && DCP.modules.demoApi;
+    if (api && typeof api._blobToDataUrl === 'function') return api._blobToDataUrl(blob);
+    return new Promise(function (resolve, reject) {
+      if (typeof FileReader === 'undefined') { reject(new Error('FileReader unavailable')); return; }
+      var reader = new FileReader();
+      reader.onload = function () { resolve(String(reader.result || '')); };
+      reader.onerror = function () { reject(reader.error || new Error('blob read failed')); };
+      reader.readAsDataURL(blob);
+    });
+  },
+  fileFromBlob: function (blob, filename, type) {
+    filename = String(filename || 'image.png');
+    type = String(type || blob.type || 'application/octet-stream');
+    if (typeof File !== 'undefined') {
+      try { return new File([blob], filename, { type: type }); } catch (e) {}
+    }
+    var file = new Blob([blob], { type: type });
+    try { file.name = filename; } catch (e) {}
+    return file;
+  },
+  upload: function (file, options) {
+    options = options || {};
+    var self = this;
+    var accept = options.accept || (/^image\//i.test(file.type || '') ? 'image/*' : '.txt');
+    var input = options.input || this.findInput(accept);
+    if (!input) return Promise.resolve({ ok: false, card: null, fileId: null, error: 'input_unavailable' });
+    var composer = options.composer || this.findComposer(input);
+    if (!composer) return Promise.resolve({ ok: false, card: null, fileId: null, error: 'composer_unavailable' });
+    var startedAt = Date.now();
+    var op = {
+      input: input, file: file, composer: composer, startedAt: startedAt,
+      cancelled: false, pollTimer: null,
+      beforeCards: new Set(this.cardList(composer))
+    };
+    if (options.signal && options.signal.aborted) return Promise.resolve({ ok: false, card: null, fileId: null, cancelled: true });
+    var promise = null, cancelFn = null;
+    var onAbort = function () { if (cancelFn) cancelFn(); };
+    if (options.signal) {
+      try { options.signal.addEventListener('abort', onAbort, { once: true }); } catch (e) {}
+    }
+    promise = new Promise(function (resolve) {
+      var settled = false;
+      function finish(result) {
+        if (settled) return;
+        settled = true;
+        if (op.pollTimer) clearTimeout(op.pollTimer);
+        op.pollTimer = null;
+        if (options.signal) { try { options.signal.removeEventListener('abort', onAbort); } catch (e) {} }
+        resolve(result);
+      }
+      cancelFn = function () {
+        op.cancelled = true;
+        if (op.pollTimer) clearTimeout(op.pollTimer);
+        finish({ ok: false, card: null, fileId: null, cancelled: true });
+      };
+      if (!self.dispatchFile(input, file)) {
+        finish({ ok: false, card: null, fileId: null, error: 'feed_failed' });
+        return;
+      }
+      (function poll() {
+        if (settled) return;
+        if (op.cancelled) { finish({ ok: false, card: null, fileId: null, cancelled: true }); return; }
+        var card = self.findCardForOperation(op);
+        var api = DCP.modules && DCP.modules.demoApi;
+        var rec = api && typeof api.findFileRecordForUpload === 'function' ? api.findFileRecordForUpload(file, startedAt) : null;
+        var fileId = self.cardFileId(card) || (rec && rec.id) || '';
+        if (fileId) {
+          if (!rec && api && typeof api.rememberFile === 'function') {
+            rec = api.rememberFile(fileId, file, { filename: file.name, mime_type: file.type, size_bytes: file.size });
+          }
+          finish({
+            ok: true, card: card, fileId: String(fileId), record: rec || null,
+            metadata: (rec && rec.metadata) || { filename: file.name, mime_type: file.type, size_bytes: file.size }
+          });
+          return;
+        }
+        if (Date.now() - startedAt > (options.timeoutMs || self.TIMEOUT_MS)) {
+          finish({ ok: false, card: card, fileId: null, error: 'timeout' });
+          return;
+        }
+        op.pollTimer = setTimeout(poll, self.POLL_MS);
+      })();
+    });
+    promise.cancel = function () { if (cancelFn) cancelFn(); };
+    return promise;
+  },
+  uploadBlob: function (blob, filename, options) {
+    var file = this.fileFromBlob(blob, filename, blob && blob.type);
+    return this.upload(file, options);
+  },
+  resolveAndUpload: function (source, options) {
+    options = options || {};
+    var self = this;
+    return this.recoverBlob(source, options).then(function (blob) {
+      if (!blob) throw new Error('attachment bytes unavailable');
+      return self.uploadBlob(blob, options.filename || 'image.png', options);
+    });
+  }
+};
+DCP.modules.officialUpload = OfficialUpload;
+
+/* ============================================================
  * modules/demoPasteTxt：复刻官方「粘贴大段文本自动转成 txt 附件」
  *
  * 每次转换都是一个 operation/session/input-version 事务。只有仍处于同一
@@ -9277,11 +10497,7 @@ var DemoPasteTxt = {
 
   /* ---------- 定位 ---------- */
   findInput: function () {
-    var list = DCP.qsa('input[type="file"]');
-    for (var i = 0; i < list.length; i++) {
-      if (/\.txt/i.test(list[i].accept || '')) return list[i];
-    }
-    return null;
+    return OfficialUpload.findInput('.txt');
   },
 
   findUploadBtn: function (input) {
@@ -9296,19 +10512,11 @@ var DemoPasteTxt = {
   },
 
   findComposer: function (input) {
-    var node = input;
-    while (node && node !== document.body) {
-      if (node.querySelector && node.querySelector('textarea')) return node;
-      node = node.parentElement;
-    }
-    return null;
+    return OfficialUpload.findComposer(input);
   },
 
   cardList: function (composer) {
-    if (!composer) return [];
-    return DCP.qsa('fileCard', composer).filter(function (card) {
-      return !!(card.querySelector && (card.querySelector('button') || card.querySelector('a[download]')));
-    });
+    return OfficialUpload.cardList(composer);
   },
 
   countCards: function (composer) {
@@ -9480,62 +10688,23 @@ var DemoPasteTxt = {
 
   /* ---------- 把 File 交给页面上传管线 ---------- */
   cardName: function (card) {
-    if (!card) return '';
-    var link = card.querySelector ? card.querySelector('a[download]') : null;
-    return String(card.getAttribute('title') || card.getAttribute('data-file-name') ||
-      (link && link.getAttribute('download')) || card.getAttribute('aria-label') || '').trim();
+    return OfficialUpload.cardName(card);
   },
 
   cardMatchesFile: function (card, file) {
-    if (!card || !file) return false;
-    var name = this.cardName(card);
-    return !!name && name === String(file.name || '');
+    return OfficialUpload.cardMatchesFile(card, file);
   },
 
   findCardForOperation: function (op) {
-    var cards = this.cardList(op.composer);
-    var matches = [];
-    for (var i = 0; i < cards.length; i++) {
-      var card = cards[i];
-      if (op.beforeCards && op.beforeCards.has(card)) continue;
-      if (this.cardMatchesFile(card, op.file)) matches.push(card);
-    }
-    return matches.length === 1 ? matches[0] : null;
+    return OfficialUpload.findCardForOperation(op);
   },
 
   feed: function (input, file, composer, op) {
-    op.beforeCards = new Set(this.cardList(composer));
-    try {
-      var dt = new DataTransfer();
-      dt.items.add(file);
-      input.files = dt.files;
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-    } catch (e) {
-      return Promise.resolve({ ok: false, card: null, cancelled: false });
+    if (op) {
+      if (op.timeoutMs == null) op.timeoutMs = this.POLL_TIMEOUT;
+      if (op.pollMs == null) op.pollMs = this.POLL_MS;
     }
-    var self = this;
-    return new Promise(function (resolve) {
-      var settled = false;
-      function finish(result) {
-        if (settled) return;
-        settled = true;
-        if (op.pollTimer) clearTimeout(op.pollTimer);
-        op.pollTimer = null;
-        op.resolveFeed = null;
-        resolve(result);
-      }
-      op.resolveFeed = finish;
-      (function poll() {
-        if (settled) return;
-        if (!self.isOperationCurrent(op)) return finish({ ok: false, card: null, cancelled: true });
-        var card = self.findCardForOperation(op);
-        if (card) return finish({ ok: true, card: card });
-        if (Date.now() - op.startedAt > self.POLL_TIMEOUT) {
-          return finish({ ok: false, card: null, cancelled: false });
-        }
-        op.pollTimer = setTimeout(poll, self.POLL_MS);
-      })();
-    });
+    return OfficialUpload.feed(input, file, composer, op);
   },
 
   /* ---------- 文本写回输入框 ---------- */
@@ -9743,14 +10912,15 @@ DCP.modules.tabTitle = TabTitle;
 /* ============================================================
  * main：初始化（chat-demo 第三方模型适配）
  *
- * 顺序：toolbar（工具条定位，ctxRing/tpsMeter 要用）→ demoapi（设置面板 + fetch 补丁）
- *       → demobridge（工具桥接，由 demoapi 的补丁触发）→ ctxRing（占用环）
- *       → tpsMeter（实时速率）→ demosearch / sessionsync / thinktimer /
- *       codedownload / sessionpin / continuegen / editcaret / officialanimations / preview /
- *       demopastetxt / tabtitle
+ * 顺序：sessionRuntime（官方会话身份）→ toolbar（工具条定位，ctxRing/tpsMeter 要用）
+ *       → demoApi（early fetch 补丁 + DOM 设置面板）→ ctxRing（占用环）
+ *       → tpsMeter（实时速率）→ demoSearch / sessionSync / thinkTimer /
+ *       codedownload / sessionPin / continueGen / editCaret / officialAnimations /
+ *       preview / demoPasteTxt / tabTitle
  * ============================================================ */
 (function () {
   var order = [
+    'sessionRuntime',
     'toolbar',
     'demoApi',
     'ctxRing',
@@ -9767,24 +10937,203 @@ DCP.modules.tabTitle = TabTitle;
     'demoPasteTxt',
     'tabTitle'
   ];
-  function initModule(name) {
+
+  var lifecycle = {
+    RETRY_BASE_MS: 100,
+    RETRY_MAX_MS: 5000,
+    order: order,
+    booted: false,
+    readyEmitted: false,
+    _retryTimer: null,
+    _retryDelay: 100,
+    _observer: null,
+    _domSchedule: null
+  };
+
+  function moduleState(m) {
+    if (!m) return 'missing';
+    if (m._initState) return m._initState;
+    return m._inited ? 'ready' : 'idle';
+  }
+
+  function setModuleState(m, state) {
+    if (!m) return;
+    m._initState = state;
+    m._inited = state === 'ready';
+  }
+
+  function hasInitWork(m, early) {
+    if (!m) return false;
+    if (early) return typeof m.initEarly === 'function' && m._earlyState !== 'ready';
+    if (typeof m.initDOM === 'function' || typeof m.init === 'function') return true;
+    return typeof m.initEarly === 'function' && m._earlyState !== 'ready';
+  }
+
+  function invoke(m, fn) {
+    var result = fn.call(m);
+    if (result && typeof result.then === 'function') {
+      return Promise.resolve(result).then(function (value) { return value !== false; });
+    }
+    return result !== false;
+  }
+
+  function failModule(name, m, error) {
+    setModuleState(m, 'failed');
+    console.error('[DCP] init fail:', name, error);
+  }
+
+  function finishEarly(m, ok) {
+    if (!ok) {
+      m._earlyState = 'failed';
+      setModuleState(m, 'failed');
+      return false;
+    }
+    m._earlyState = 'ready';
+    // early 只完成无 DOM 的一半；还有 initDOM/init 的模块必须等 DOM boot。
+    if (typeof m.initDOM === 'function' || typeof m.init === 'function') setModuleState(m, 'idle');
+    else setModuleState(m, 'ready');
+    return true;
+  }
+
+  function initModule(name, early) {
     var m = DCP.modules[name];
-    if (!m || typeof m.init !== 'function' || m._inited) return;
+    if (!m || !hasInitWork(m, early)) return true;
+    if (!early && moduleState(m) === 'ready') return true;
+    if (moduleState(m) === 'initializing') return false;
+
+    setModuleState(m, 'initializing');
+    var earlyCall = early || !!(m.initEarly && m._earlyState !== 'ready');
+    var fn = earlyCall ? m.initEarly : (typeof m.initDOM === 'function' ? m.initDOM : m.init);
+    var result;
     try {
-      m.init();
-      m._inited = true;
+      result = invoke(m, fn);
     } catch (e) {
-      console.error('[DCP] init fail:', name, e);
+      if (earlyCall) {
+        console.error('[DCP] early init fail:', name, e);
+        return finishEarly(m, false);
+      }
+      failModule(name, m, e);
+      return false;
+    }
+    if (result && typeof result.then === 'function') {
+      return result.then(function (ok) {
+        return earlyCall ? finishEarly(m, ok) : settleDom(m, ok);
+      }, function (e) {
+        if (earlyCall) {
+          console.error('[DCP] early init fail:', name, e);
+          return finishEarly(m, false);
+        }
+        failModule(name, m, e);
+        return false;
+      });
+    }
+    return earlyCall ? finishEarly(m, result) : settleDom(m, result);
+  }
+
+  function settleDom(m, ok) {
+    if (ok) setModuleState(m, 'ready');
+    else setModuleState(m, 'idle');
+    return ok;
+  }
+
+  function pendingNames() {
+    return order.filter(function (name) {
+      var m = DCP.modules[name];
+      if (!m) return false;
+      if (moduleState(m) === 'ready') return false;
+      return hasInitWork(m, false);
+    });
+  }
+
+  function ensureRetry() {
+    if (!lifecycle.booted || !pendingNames().length) {
+      lifecycle._retryDelay = lifecycle.RETRY_BASE_MS;
+      return;
+    }
+    if (lifecycle._retryTimer) return;
+    var delay = lifecycle._retryDelay;
+    lifecycle._retryDelay = Math.min(lifecycle.RETRY_MAX_MS, delay * 2);
+    lifecycle._retryTimer = setTimeout(function () {
+      lifecycle._retryTimer = null;
+      retryPending(false);
+    }, delay);
+  }
+
+  function retryPending(fromMutation) {
+    if (!lifecycle.booted) return;
+    var names = pendingNames();
+    if (!names.length) {
+      lifecycle._retryDelay = lifecycle.RETRY_BASE_MS;
+      return;
+    }
+    if (fromMutation && lifecycle._retryTimer) clearTimeout(lifecycle._retryTimer);
+    lifecycle._retryTimer = null;
+    var results = names.map(function (name) { return initModule(name, false); });
+    Promise.all(results).then(ensureRetry, ensureRetry);
+  }
+
+  function scheduleDomRetry() {
+    if (!lifecycle.booted) return;
+    if (lifecycle._domSchedule) lifecycle._domSchedule.cancel();
+    var delay = Math.min(150, Math.max(25, lifecycle._retryDelay / 2));
+    lifecycle._domSchedule = DCP.ui && typeof DCP.ui.debounce === 'function'
+      ? DCP.ui.debounce(function () { retryPending(true); }, delay)
+      : Utils.debounce(function () { retryPending(true); }, delay);
+    lifecycle._domSchedule();
+  }
+
+  function bindDomRetry() {
+    if (lifecycle._observer || typeof MutationObserver === 'undefined') return;
+    var target = document.body || document.documentElement;
+    if (!target) return;
+    var options = {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['class', 'aria-current']
+    };
+    if (DCP.ui && typeof DCP.ui.observeRelevant === 'function') {
+      lifecycle._observer = DCP.ui.observeRelevant(target, scheduleDomRetry, options);
+    } else {
+      lifecycle._observer = new MutationObserver(scheduleDomRetry);
+      lifecycle._observer.observe(target, options);
     }
   }
+
   function boot() {
-    try {
-      order.forEach(initModule);
+    if (lifecycle.booted) return;
+    lifecycle.booted = true;
+    bindDomRetry();
+    order.forEach(function (name) { initModule(name, false); });
+    if (!lifecycle.readyEmitted) {
+      lifecycle.readyEmitted = true;
       DCP.emit('dcp:ready');
       console.log('%c[DeepSeek Chat-Demo Plus] v' + DCP.version + ' loaded', 'color:#3b6cf6');
-    } catch (e) { console.error('[DCP] boot error', e); }
+    }
+    ensureRetry();
   }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+
+  DCP.lifecycle = lifecycle;
+  lifecycle.state = function (name) { return moduleState(DCP.modules[name]); };
+  lifecycle.initModule = initModule;
+  lifecycle.retryPending = retryPending;
+  lifecycle.boot = boot;
+
+  // document-start：先装 fetch 包装器等无 DOM 依赖能力，再等官方 DOM。
+  order.forEach(function (name) {
+    var m = DCP.modules[name];
+    if (m && typeof m.initEarly === 'function') {
+      var ok = initModule(name, true);
+      if (ok && typeof ok.then === 'function') {
+        ok.then(function (ready) { if (ready) m._earlyState = 'ready'; }, function () {});
+      } else if (ok) {
+        m._earlyState = 'ready';
+      }
+    }
+  });
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
   else boot();
 })();
 

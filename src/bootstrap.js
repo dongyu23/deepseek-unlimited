@@ -275,12 +275,32 @@ var DCP = {
   modules: dict(),
   _ev: dict(),
   on: function (name, fn) {
-    if (!name || typeof fn !== 'function') return;
-    (this._ev[name] || (this._ev[name] = [])).push(fn);
+    if (!name || typeof fn !== 'function') return function () {};
+    var list = this._ev[name] || (this._ev[name] = []);
+    list.push(fn);
+    var self = this;
+    return function () { self.off(name, fn); };
+  },
+  off: function (name, fn) {
+    if (!name) return false;
+    var list = this._ev[name];
+    if (!list) return false;
+    if (typeof fn !== 'function') {
+      delete this._ev[name];
+      return true;
+    }
+    var next = list.filter(function (item) { return item !== fn; });
+    if (next.length === list.length) return false;
+    if (next.length) this._ev[name] = next;
+    else delete this._ev[name];
+    return true;
   },
   emit: function (name, payload) {
-    var list = this._ev[name] || [];
+    var list = (this._ev[name] || []).slice();
     for (var i = 0; i < list.length; i++) {
+      // A handler may tear down a later handler while this event is being
+      // dispatched. Honour that teardown instead of calling a detached listener.
+      if ((this._ev[name] || []).indexOf(list[i]) === -1) continue;
       try { list[i](payload); }
       catch (e) { console.error('[DCP]', redactText(name), redactLog(e)); }
     }

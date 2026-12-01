@@ -129,3 +129,31 @@ test('ThinkTimer ignores events for a different session and accepts id completio
   env.timer.onSessionChange({ sessionId: null });
   assert.equal(env.timer._active, false);
 });
+
+test('ThinkTimer freezes elapsed time on error and ignores late starts for the same request', async function () {
+  const env = makeEnv();
+  env.timer.start({ requestId: 'r1', sessionId: 's1', epoch: 1 });
+  env.timer._start = Date.now() - 3200;
+  env.timer._blockStart = env.timer._start;
+  env.timer.tick();
+  const startedAt = env.timer._start;
+  env.timer.onTpsIdle({ requestId: 'r1', sessionId: 's1', epoch: 1, state: 'error' });
+  assert.equal(env.timer._active, false);
+  assert.equal(env.timer._start, startedAt);
+  assert.equal(env.timer._finishedRequestId, 'r1');
+  assert.equal(env.inside.titleText.textContent, '已停止（用时 3 秒）');
+  env.timer.onActivity({ requestId: 'r1', sessionId: 's1', epoch: 1, state: 'generating' });
+  assert.equal(env.timer._active, false);
+  env.inside.titleText.textContent = '已停止';
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(env.inside.titleText.textContent, '已停止（用时 3 秒）');
+});
+
+test('ThinkTimer leaves the official completed thinking label untouched', async function () {
+  const env = makeEnv();
+  env.timer.start({ requestId: 'r1', sessionId: 's1', epoch: 1 });
+  env.inside.titleText.textContent = '已思考（用时 2 秒）';
+  env.timer.onTpsIdle({ requestId: 'r1', sessionId: 's1', epoch: 1, state: 'done' });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(env.inside.titleText.textContent, '已思考（用时 2 秒）');
+});

@@ -38,7 +38,7 @@ var DemoApi = {
     var raw = String(ep || this.DEFAULT_BASE).trim();
     try {
       var u = new URL(raw);
-      return u.protocol === 'https:' && u.origin === this.OFFICIAL_ORIGIN &&
+      return u.protocol === 'https:' && this.OFFICIAL_ORIGINS.indexOf(u.origin) !== -1 &&
         !u.username && !u.password && !u.search && !u.hash &&
         /^\/anthropic\/v1(?:\/messages)?\/?$/.test(u.pathname);
     } catch (e) {
@@ -61,14 +61,330 @@ var DemoApi = {
   FILE_CACHE_MAX_ENTRIES: 64,
   FILE_CACHE_MAX_BYTES: 32 * 1024 * 1024,
   FILE_WAIT_TIMEOUT_MS: 8000,
+  // 官方 Files API 不提供原文件下载；编辑/重发/刷新后的图片只能依赖上传时
+  // 留下的正文。内存 LRU 是热缓存，IndexedDB 是跨刷新/跨标签的冷存储。
+  FILE_DB_NAME: 'dcp-official-attachments',
+  FILE_DB_VERSION: 1,
+  FILE_DB_STORE: 'files',
+  FILE_DB_MAX_ENTRIES: 128,
+  FILE_DB_MAX_BYTES: 64 * 1024 * 1024,
+  FILE_DB_MAX_FILE_BYTES: 16 * 1024 * 1024,
+  FILE_DB_TIMEOUT_MS: 3000,
   _fileTexts: Object.create(null),
   _fileBytes: 0,
   _fileSeq: 0,
+  _fileDbPromise: null,
+  _durableLoads: Object.create(null),
   _textExtRe: /\.(txt|md|csv|tsv|json|log|ya?ml|yml|ini|conf|cfg|html?|css|js|mjs|cjs|ts|tsx|jsx|py|go|java|c|cc|cpp|cxx|h|hpp|rs|rb|sh|bash|zsh|sql|xml|toml|dot|gv|proto|tex|bib|sty|cls|lisp|el|vim|r|lua|pl|pm|php|ps1|bat|cmd|awk|sed|make|mk|cmake|gradle|sbt|scala|kt|kts|swift|m|mm|dart|erl|hrl|ex|exs|clj|hs|lhs|ml|mli|fs|fsi|fsx|nim|cr|d|zig|v|sv|vhd|asm|s)$/i,
 
   _shouldCacheFiles: function () {
     return !!DCP.config.get('demoCustom');
   },
+
+  /* ---------- Blob / DataURL 归一 ---------- */
+  _bytesToBase64: function (bytes) {
+    var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    var out = '', i, a, b, c;
+    for (i = 0; i < bytes.length; i += 3) {
+      a = bytes[i];
+      b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+      c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+      out += chars[a >> 2];
+      out += chars[((a & 3) << 4) | (b >> 4)];
+      out += i + 1 < bytes.length ? chars[((b & 15) << 2) | (c >> 6)] : '=';
+      out += i + 2 < bytes.length ? chars[c & 63] : '=';
+    }
+    return out;
+  },
+  _base64ToBytes: function (text) {
+    var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    var clean = String(text || '').replace(/\s+/g, '').replace(/=+$/, '');
+    var out = [], acc = 0, bits = 0, i, value;
+    for (i = 0; i < clean.length; i++) {
+      value = chars.indexOf(clean[i]);
+      if (value < 0) continue;
+      acc = (acc << 6) | value;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out.push((acc >> bits) & 255);
+      }
+    }
+    return out;
+  },
+  _blobToDataUrl: function (blob) {
+    if (!blob) return Promise.resolve('');
+    var self = this;
+    var type = String(blob.type || 'application/octet-stream');
+    if (typeof FileReader !== 'undefined') {
+      return new Promise(function (resolve, reject) {
+        try {
+          var reader = new FileReader();
+          reader.onload = function () { resolve(String(reader.result || '')); };
+          reader.onerror = function () { reject(reader.error || new Error('blob read failed')); };
+          reader.onabort = function () { reject(new Error('blob read aborted')); };
+          reader.readAsDataURL(blob);
+        } catch (e) { reject(e); }
+      });
+    }
+    if (typeof blob.arrayBuffer === 'function') {
+      return blob.arrayBuffer().then(function (buffer) {
+        var bytes = typeof Uint8Array !== 'undefined' ? new Uint8Array(buffer) : [];
+        for (var i = 0; i < buffer.byteLength; i++) bytes[i] = buffer[i];
+        return 'data:' + type + ';base64,' + self._bytesToBase64(bytes);
+      });
+    }
+    return Promise.reject(new Error('blob reader unavailable'));
+  },
+  _dataUrlToBlob: function (dataUrl) {
+    var match = /^data:([^,]*?),(.*)$/is.exec(String(dataUrl || ''));
+    if (!match) return null;
+    var mime = String(match[1].split(';')[0] || 'application/octet-stream');
+    var payload = match[2], bytes;
+    if (/;base64$/i.test(match[1])) bytes = this._base64ToBytes(payload);
+    else {
+      var decoded = '';
+      try { decoded = typeof decodeURIComponent === 'function' ? decodeURIComponent(payload) : payload; } catch (e) { decoded = payload; }
+      bytes = [];
+      for (var i = 0; i < decoded.length; i++) bytes.push(decoded.charCodeAt(i) & 255);
+    }
+    if (typeof Blob === 'undefined') return null;
+    try {
+      var array = typeof Uint8Array !== 'undefined' ? new Uint8Array(bytes) : bytes;
+      return new Blob([array], { type: mime });
+    } catch (e) { return null; }
+  },
+
+  /* ---------- 有界 IndexedDB 冷缓存 ---------- */
+  _openFileDb: function () {
+    var self = this;
+    if (typeof indexedDB === 'undefined' || !indexedDB || typeof indexedDB.open !== 'function') {
+      return Promise.resolve(null);
+    }
+    if (this._fileDbPromise) return this._fileDbPromise;
+    this._fileDbPromise = new Promise(function (resolve) {
+      var req = null, settled = false, db = null;
+      var timer = setTimeout(function () { done(null); }, self.FILE_DB_TIMEOUT_MS);
+      function done(value) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!value) self._fileDbPromise = null;
+        resolve(value);
+      }
+      try { req = indexedDB.open(self.FILE_DB_NAME, self.FILE_DB_VERSION); }
+      catch (e) { done(null); return; }
+      if (!req) { done(null); return; }
+      req.onupgradeneeded = function () {
+        try {
+          db = req.result;
+          if (!db.objectStoreNames.contains(self.FILE_DB_STORE)) {
+            db.createObjectStore(self.FILE_DB_STORE, { keyPath: 'id' });
+          }
+        } catch (e) { done(null); }
+      };
+      req.onsuccess = function () {
+        if (settled) { try { req.result.close(); } catch (e) {} return; }
+        db = req.result;
+        if (!db.objectStoreNames.contains(self.FILE_DB_STORE)) { done(null); try { db.close(); } catch (e) {} return; }
+        done(db);
+      };
+      req.onerror = function () { done(null); };
+      req.onabort = function () { done(null); };
+      req.onblocked = function () { done(null); };
+    });
+    return this._fileDbPromise;
+  },
+  _persistFileRecord: function (rec) {
+    if (!rec || !rec.id || !rec.blob) return Promise.resolve(false);
+    if (rec.blob.size > this.FILE_DB_MAX_FILE_BYTES) return Promise.resolve(false);
+    var self = this;
+    var snapshot = {
+      id: rec.id,
+      name: rec.name,
+      type: rec.type,
+      size: rec.size,
+      weightBytes: rec.weightBytes || 0,
+      storedBytes: rec.blob.size || rec.size || 0,
+      lastUsed: rec.lastUsed || Date.now(),
+      createdAt: rec.createdAt || Date.now(),
+      blob: rec.blob,
+      text: typeof rec.text === 'string' ? rec.text : undefined,
+      metadata: rec.metadata || {}
+    };
+    return this._openFileDb().then(function (db) {
+      if (!db) return false;
+      return new Promise(function (resolve) {
+        var tx = null, settled = false;
+        var timer = setTimeout(function () { done(false); }, self.FILE_DB_TIMEOUT_MS);
+        function done(ok) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (ok) rec.persisted = true;
+          resolve(!!ok);
+        }
+        try {
+          tx = db.transaction(self.FILE_DB_STORE, 'readwrite');
+          var store = tx.objectStore(self.FILE_DB_STORE);
+          store.put(snapshot);
+          var getAll = store.getAll();
+          getAll.onsuccess = function () {
+            try {
+              var rows = getAll.result || [];
+              rows.sort(function (a, b) {
+                return (a.lastUsed || 0) - (b.lastUsed || 0) || (a.createdAt || 0) - (b.createdAt || 0);
+              });
+              var total = rows.reduce(function (sum, row) { return sum + (Number(row.storedBytes) || 0); }, 0);
+              for (var i = 0; i < rows.length; i++) {
+                if (rows.length <= self.FILE_DB_MAX_ENTRIES && total <= self.FILE_DB_MAX_BYTES) break;
+                try { store.delete(rows[i].id); } catch (e) {}
+                rows.splice(i, 1);
+                i--;
+                total = rows.reduce(function (sum, row) { return sum + (Number(row.storedBytes) || 0); }, 0);
+              }
+            } catch (e) {}
+          };
+          tx.oncomplete = function () { done(true); };
+          tx.onerror = function () { done(false); };
+          tx.onabort = function () { done(false); };
+        } catch (e) { done(false); }
+      });
+    });
+  },
+  _loadDurableFileRecord: function (id) {
+    if (!id) return Promise.resolve(null);
+    var self = this;
+    return this._openFileDb().then(function (db) {
+      if (!db) return null;
+      return new Promise(function (resolve) {
+        var tx = null, settled = false;
+        var timer = setTimeout(function () { done(null); }, self.FILE_DB_TIMEOUT_MS);
+        function done(value) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value || null);
+        }
+        try {
+          tx = db.transaction(self.FILE_DB_STORE, 'readonly');
+          var get = tx.objectStore(self.FILE_DB_STORE).get(id);
+          get.onsuccess = function () { done(get.result || null); };
+          get.onerror = function () { done(null); };
+          tx.onabort = function () { done(null); };
+          tx.onerror = function () { done(null); };
+        } catch (e) { done(null); }
+      });
+    });
+  },
+  _clearDurableFileCache: function () {
+    var self = this;
+    return this._openFileDb().then(function (db) {
+      if (!db) return false;
+      return new Promise(function (resolve) {
+        var tx = null, settled = false;
+        var timer = setTimeout(function () { done(false); }, self.FILE_DB_TIMEOUT_MS);
+        function done(ok) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(!!ok);
+        }
+        try {
+          tx = db.transaction(self.FILE_DB_STORE, 'readwrite');
+          tx.objectStore(self.FILE_DB_STORE).clear();
+          tx.oncomplete = function () { done(true); };
+          tx.onerror = function () { done(false); };
+          tx.onabort = function () { done(false); };
+        } catch (e) { done(false); }
+      });
+    });
+  },
+  _rehydrateFileRecord: function (raw) {
+    if (!raw || !raw.id) return null;
+    if (this._fileTexts[raw.id]) return this._fileTexts[raw.id];
+    var blob = raw.blob || null;
+    if (!blob && raw.dataUrl) blob = this._dataUrlToBlob(raw.dataUrl);
+    if (!blob && typeof raw.text === 'string' && typeof Blob !== 'undefined') {
+      try { blob = new Blob([raw.text], { type: raw.type || 'text/plain' }); } catch (e) {}
+    }
+    var meta = raw.metadata || {
+      filename: raw.name,
+      mime_type: raw.type,
+      size_bytes: raw.size
+    };
+    var rec = this._createFileRecord(raw.id, blob, meta, true);
+    if (rec && typeof raw.text === 'string' && !rec.text) {
+      rec.text = raw.text;
+      rec.error = null;
+      this._finishFileRead(rec);
+    }
+    return rec;
+  },
+  loadFileRecord: function (id) {
+    id = id == null ? '' : String(id);
+    if (!id) return Promise.resolve(null);
+    if (this._fileTexts[id]) {
+      this._touchFileRecord(this._fileTexts[id]);
+      return Promise.resolve(this._fileTexts[id]);
+    }
+    if (this._durableLoads[id]) return this._durableLoads[id];
+    var self = this;
+    var pending = this._loadDurableFileRecord(id).then(function (raw) {
+      return raw ? self._rehydrateFileRecord(raw) : null;
+    }).then(function (rec) {
+      delete self._durableLoads[id];
+      return rec;
+    }, function () {
+      delete self._durableLoads[id];
+      return null;
+    });
+    this._durableLoads[id] = pending;
+    return pending;
+  },
+  findFileRecordForUpload: function (file, since) {
+    var best = null;
+    Object.keys(this._fileTexts).forEach(function (id) {
+      var rec = this._fileTexts[id];
+      if (!rec) return;
+      if (rec.file === file || rec.blob === file) { best = rec; return; }
+      if (since && (rec.createdAt || 0) < since - 1000) return;
+      if (file && rec.name === file.name && rec.size === file.size && rec.type === file.type) {
+        if (!best || (rec.createdAt || 0) > (best.createdAt || 0)) best = rec;
+      }
+    }, this);
+    return best;
+  },
+  rememberFile: function (id, file, meta) {
+    return this._createFileRecord(id, file, meta || {}, true);
+  },
+  deleteFileRecord: function (id) {
+    id = id == null ? '' : String(id);
+    if (!id) return Promise.resolve(false);
+    this._evictFileRecord(id);
+    var self = this;
+    return this._openFileDb().then(function (db) {
+      if (!db) return false;
+      return new Promise(function (resolve) {
+        var tx = null, settled = false;
+        var timer = setTimeout(function () { done(false); }, self.FILE_DB_TIMEOUT_MS);
+        function done(ok) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(!!ok);
+        }
+        try {
+          tx = db.transaction(self.FILE_DB_STORE, 'readwrite');
+          tx.objectStore(self.FILE_DB_STORE).delete(id);
+          tx.oncomplete = function () { done(true); };
+          tx.onerror = function () { done(false); };
+          tx.onabort = function () { done(false); };
+        } catch (e) { done(false); }
+      });
+    });
+  },
+
   _touchFileRecord: function (rec) {
     if (!rec) return;
     rec.lastUsed = Date.now();
@@ -112,7 +428,7 @@ var DemoApi = {
     this._touchFileRecord(rec);
     this._enforceFileLimits();
   },
-  clearFileCache: function () {
+  clearFileCache: function (clearDurable) {
     var self = this;
     Object.keys(this._fileTexts).forEach(function (id) {
       var rec = self._fileTexts[id];
@@ -127,6 +443,7 @@ var DemoApi = {
       delete self._fileTexts[id];
     });
     this._fileBytes = 0;
+    return clearDurable === false ? Promise.resolve(false) : this._clearDurableFileCache();
   },
   _finishFileRead: function (rec, error) {
     if (!rec || rec._readyDone) return;
@@ -185,8 +502,16 @@ var DemoApi = {
       return;
     }
     if (typeof FileReader === 'undefined') {
-      rec.error = 'image_reader_unavailable';
-      self._finishFileRead(rec);
+      self._blobToDataUrl(file).then(function (dataUrl) {
+        rec.dataUrl = String(dataUrl || '');
+        var match = rec.dataUrl.match(/^data:([^;]+);base64,/i);
+        rec.mediaType = (match && match[1]) || file.type || '';
+        self._finishFileRead(rec);
+      }, function () {
+        rec.error = 'image_reader_unavailable';
+        rec.dataUrl = undefined;
+        self._finishFileRead(rec);
+      });
       return;
     }
     try {
@@ -214,8 +539,8 @@ var DemoApi = {
       self._finishFileRead(rec);
     }
   },
-  _createFileRecord: function (id, file, meta) {
-    if (!id || !this._shouldCacheFiles()) return null;
+  _createFileRecord: function (id, file, meta, force) {
+    if (!id || (!force && !this._shouldCacheFiles())) return null;
     id = String(id);
     meta = meta && typeof meta === 'object' ? meta : {};
     var name = String(meta.filename || (file && file.name) || '');
@@ -226,9 +551,15 @@ var DemoApi = {
     else size = Math.max(size, fileSize);
     var rec = {
       id: id,
+      officialId: id,
       name: name,
       type: type,
       size: size,
+      file: file || null,
+      blob: file || null,
+      metadata: { filename: name, mime_type: type, size_bytes: size },
+      createdAt: Date.now(),
+      persisted: false,
       lastUsed: 0,
       usedSeq: 0,
       truncated: false,
@@ -249,8 +580,10 @@ var DemoApi = {
     var looksText = /^text\//.test(type) || this._textExtRe.test(name);
     var looksImage = /^image\//.test(type);
     if (looksText) rec.weightBytes = Math.min(size, this.FILE_TEXT_MAX_BYTES);
-    else if (looksImage && DCP.config.get('demoMultimodal')) rec.weightBytes = Math.min(size, this.FILE_IMAGE_MAX_BYTES);
+    else if (looksImage) rec.weightBytes = Math.min(size, this.FILE_IMAGE_MAX_BYTES);
     this._cacheFileRecord(rec);
+    // 内存 LRU 逐出不等于删除：冷存储仍保留原文件，刷新/跨标签可恢复。
+    this._persistFileRecord(rec);
     if (rec.evicted) {
       rec.error = 'evicted';
       this._finishFileRead(rec);
@@ -258,7 +591,10 @@ var DemoApi = {
     }
     if (looksText) this._readTextFile(rec, file);
     else if (looksImage) {
-      if (!DCP.config.get('demoMultimodal')) {
+      if (!file) {
+        rec.error = 'image_bytes_unavailable';
+        this._finishFileRead(rec);
+      } else if (!DCP.config.get('demoMultimodal')) {
         rec.skipped = true;
         this._finishFileRead(rec);
       } else this._readImageFile(rec, file);
@@ -267,7 +603,9 @@ var DemoApi = {
   },
   _missingFileRecord: function (id) {
     var rec = {
-      id: id, name: '', type: '', size: 0, lastUsed: Date.now(), usedSeq: 0,
+      id: id, officialId: id, name: '', type: '', size: 0,
+      file: null, blob: null, metadata: {}, createdAt: 0, persisted: false,
+      lastUsed: Date.now(), usedSeq: 0,
       truncated: false, error: 'not_found', timedOut: false, skipped: false,
       text: undefined, dataUrl: undefined, mediaType: '', weightBytes: 0, cached: false,
       evicted: false, ready: null, _readyDone: true, _resolveReady: null
@@ -280,6 +618,7 @@ var DemoApi = {
     return new Promise(function (resolve) {
       var settled = false;
       var pollTimer = null;
+      var nextDurableCheck = 0;
       var done = function (rec) {
         if (settled) return;
         settled = true;
@@ -304,12 +643,32 @@ var DemoApi = {
           done(rec);
         });
       };
-      var check = function () {
-        var rec = self._fileTexts[id];
-        if (rec) { awaitReady(rec); return; }
+      var schedule = function () {
+        if (settled) return;
         var remaining = deadline - Date.now();
         if (remaining <= 0) { done(self._missingFileRecord(id)); return; }
-        pollTimer = setTimeout(check, Math.min(25, remaining));
+        pollTimer = setTimeout(check, Math.min(50, remaining));
+      };
+      var check = function () {
+        if (settled) return;
+        var rec = self._fileTexts[id];
+        if (rec) { awaitReady(rec); return; }
+        var now = Date.now();
+        if (now >= nextDurableCheck) {
+          nextDurableCheck = now + 100;
+          var remaining = Math.max(1, deadline - now);
+          var load = self.loadFileRecord(id);
+          if (Utils && typeof Utils.withTimeout === 'function') {
+            load = Utils.withTimeout(load, remaining, 'attachment lookup timed out');
+          }
+          load.then(function (loaded) {
+            if (settled) return;
+            if (loaded) { awaitReady(loaded); return; }
+            schedule();
+          }, function () { schedule(); });
+          return;
+        }
+        schedule();
       };
       check();
     });
@@ -352,8 +711,10 @@ var DemoApi = {
         if (!resp || resp.ok === false || typeof resp.clone !== 'function') return resp;
         try {
           resp.clone().json().then(function (meta) {
-            if (!meta || !meta.id) return;
-            self._createFileRecord(meta.id, file, meta);
+            if (!meta) return;
+            var id = meta.id || meta.file_id || meta.fileId;
+            if (!id) return;
+            self._createFileRecord(id, file, meta);
           }, function () {});
         } catch (e) {}
         return resp;
@@ -362,6 +723,257 @@ var DemoApi = {
       // 非 FormData 或不可读取的 body 保持官方原生行为。
       return orig.call(selfArg, req);
     });
+  },
+
+  /* ---------- 图片源归一 / 编辑重发恢复 ---------- */
+  _uploadHelper: function () {
+    return DCP.modules && DCP.modules.officialUpload || null;
+  },
+  _isOfficialTargetUrl: function (url) {
+    try {
+      var u = new URL(url);
+      return this.OFFICIAL_ORIGINS.indexOf(u.origin) !== -1 &&
+        u.pathname === this.OFFICIAL_MESSAGES_PATH && !u.search && !u.hash;
+    } catch (e) { return false; }
+  },
+  normalizeImageSource: function (source, block) {
+    if (typeof source === 'string') source = { url: source };
+    if (!source || typeof source !== 'object') source = block || {};
+    var id = source.file_id || source.fileId || source.fileID;
+    if (id || source.type === 'file') {
+      return id ? { type: 'file', file_id: String(id) } : null;
+    }
+    var dataUrl = source.dataUrl || source.data_url || '';
+    if (!dataUrl && typeof source.data === 'string' && /^data:/i.test(source.data)) dataUrl = source.data;
+    if (!dataUrl && typeof source.url === 'string' && /^data:/i.test(source.url)) dataUrl = source.url;
+    if (dataUrl) {
+      var match = /^data:([^;,]+)(;base64)?,/i.exec(dataUrl);
+      return {
+        type: 'base64',
+        media_type: String(source.media_type || source.mediaType || source.mimeType || (match && match[1]) || 'image/png'),
+        data: String(dataUrl).slice(String(dataUrl).indexOf(',') + 1),
+        encoding: match && match[2] ? 'base64' : 'text'
+      };
+    }
+    if (source.type === 'base64' || source.data) {
+      return {
+        type: 'base64',
+        media_type: String(source.media_type || source.mediaType || source.mimeType || 'image/png'),
+        data: String(source.data || '')
+      };
+    }
+    var url = source.url || source.src || source.href || source.blobUrl || source.blob_url;
+    if (typeof url === 'string' && url) {
+      if (/^blob:/i.test(url)) {
+        return { type: 'blob', url: url, media_type: String(source.media_type || source.mediaType || source.mimeType || '') };
+      }
+      return { type: 'url', url: url, media_type: String(source.media_type || source.mediaType || source.mimeType || '') };
+    }
+    return null;
+  },
+  _attachmentError: function (name, code) {
+    var error = new Error('附件「' + String(name || '未命名文件') + '」的原始数据不可用，请移除后重新添加附件再发送。');
+    error.code = code || 'ATTACHMENT_BYTES_UNAVAILABLE';
+    return error;
+  },
+  _reconstructBodyAttachments: async function (body) {
+    var search = DCP.modules && DCP.modules.demoSearch;
+    if (!search || !Array.isArray(body.messages)) return { body: body, changed: false, metadata: {} };
+    var session = null;
+    try {
+      if (typeof search.currentSession === 'function') {
+        var pending = search.currentSession();
+        session = Utils && typeof Utils.withTimeout === 'function'
+          ? await Utils.withTimeout(pending, 1500, 'attachment session lookup timed out')
+          : await pending;
+      }
+      if (!session && typeof search.findSessionByRequestMessages === 'function') {
+        pending = search.findSessionByRequestMessages(body.messages, Date.now(), true);
+        session = Utils && typeof Utils.withTimeout === 'function'
+          ? await Utils.withTimeout(pending, 1500, 'attachment session lookup timed out')
+          : await pending;
+      }
+    } catch (e) { session = null; }
+    if (!session || typeof search.reconstructRequestAttachments !== 'function') {
+      return { body: body, changed: false, metadata: {} };
+    }
+    var result = search.reconstructRequestAttachments(body.messages, session);
+    if (!result || !Array.isArray(result.messages)) return { body: body, changed: false, metadata: {} };
+    return {
+      body: Object.assign({}, body, { messages: result.messages }),
+      changed: !!result.changed,
+      metadata: result.metadata || {}
+    };
+  },
+  _recoverBlockBlob: function (block, meta) {
+    var helper = this._uploadHelper();
+    var norm = this.normalizeImageSource(block && block.source, block);
+    if (!norm) return Promise.resolve(null);
+    if (norm.type === 'base64') {
+      if (helper && typeof helper.dataUrlToBlob === 'function') {
+        try { return Promise.resolve(helper.dataUrlToBlob('data:' + norm.media_type + ';base64,' + norm.data)); } catch (e) {}
+      }
+      return Promise.resolve(this._dataUrlToBlob('data:' + norm.media_type + ';base64,' + norm.data));
+    }
+    if (norm.type === 'blob' || norm.type === 'url') {
+      if (helper && typeof helper.recoverBlob === 'function') {
+        return Promise.resolve(helper.recoverBlob(norm.url)).catch(function () { return null; });
+      }
+      if (norm.type === 'blob') return Promise.resolve(null);
+    }
+    if (norm.type === 'file' && helper && typeof helper.findCardForSource === 'function') {
+      var card = helper.findCardForSource({
+        file_id: norm.file_id,
+        name: meta && meta.name,
+        filename: meta && meta.name
+      }, {});
+      if (card && typeof helper.recoverBlobFromCard === 'function') {
+        return Promise.resolve(helper.recoverBlobFromCard(card)).catch(function () { return null; });
+      }
+    }
+    return Promise.resolve(null);
+  },
+  _uploadRecoveredBlob: function (blob, block, meta) {
+    var self = this;
+    var helper = this._uploadHelper();
+    if (!helper || typeof helper.upload !== 'function') {
+      return Promise.reject(this._attachmentError(meta && meta.name, 'OFFICIAL_UPLOAD_UNAVAILABLE'));
+    }
+    var name = String((meta && meta.name) || (block && (block.name || block.title)) || 'image.png');
+    var type = String(blob.type || (meta && meta.mimeType) || 'image/png');
+    var file = helper.fileFromBlob ? helper.fileFromBlob(blob, name, type) : blob;
+    return Promise.resolve(helper.upload(file, {})).then(function (result) {
+      if (!result || !result.ok || !result.fileId) {
+        var error = self._attachmentError(name, 'OFFICIAL_UPLOAD_FAILED');
+        error.cause = result && result.error || 'upload failed';
+        throw error;
+      }
+      var record = result.record || self.rememberFile(result.fileId, file, result.metadata || {
+        filename: name, mime_type: type, size_bytes: file.size
+      });
+      return { record: record, fileId: result.fileId, card: result.card || null };
+    });
+  },
+  _ensureThirdPartyImage: async function (block, meta) {
+    var self = this;
+    var norm = this.normalizeImageSource(block && block.source, block);
+    if (!norm) throw this._attachmentError(meta && meta.name);
+    if (norm.type === 'base64') {
+      return { source: { type: 'base64', media_type: norm.media_type, data: norm.data }, changed: true };
+    }
+    var record = null;
+    if (norm.type === 'file') record = await this.loadFileRecord(norm.file_id);
+    var dataUrl = record && record.dataUrl;
+    if (!dataUrl && record && record.blob) dataUrl = await this._blobToDataUrl(record.blob);
+    if (!dataUrl) {
+      var blob = await this._recoverBlockBlob(block, meta);
+      if (blob) {
+        var helper = this._uploadHelper();
+        if (helper && typeof helper.upload === 'function') {
+          var uploaded = await this._uploadRecoveredBlob(blob, block, meta);
+          record = uploaded.record;
+          if (!dataUrl && record && record.dataUrl) dataUrl = record.dataUrl;
+          if (!dataUrl && record && record.blob) dataUrl = await this._blobToDataUrl(record.blob);
+        } else {
+          dataUrl = await this._blobToDataUrl(blob);
+        }
+      }
+    }
+    if (!dataUrl || dataUrl.indexOf('base64,') === -1) {
+      throw this._attachmentError((meta && meta.name) || (record && record.name) || norm.file_id || 'image');
+    }
+    var mediaType = (record && record.mediaType) || norm.media_type ||
+      (dataUrl.match(/^data:([^;]+);base64,/i) || [])[1] || 'image/png';
+    return {
+      source: { type: 'base64', media_type: mediaType, data: dataUrl.slice(dataUrl.indexOf('base64,') + 7) },
+      changed: true
+    };
+  },
+  _ensureOfficialImage: async function (block, meta) {
+    var self = this;
+    var norm = this.normalizeImageSource(block && block.source, block);
+    if (!norm) throw this._attachmentError(meta && meta.name);
+    if (norm.type === 'file') {
+      // 官方端点自己仍持有 file_id；本地没有正文不应阻断官方透传，也不必
+      // 为一次官方请求等待 IndexedDB。需要正文的是第三方端点分支。
+      return { source: { type: 'file', file_id: norm.file_id }, changed: true };
+    }
+    if (norm.type === 'url') return { source: { type: 'url', url: norm.url }, changed: true };
+    var recovered = await this._recoverBlockBlob(block, meta);
+    if (!recovered) throw this._attachmentError(meta && meta.name);
+    var uploadedAgain = await this._uploadRecoveredBlob(recovered, block, meta);
+    return { source: { type: 'file', file_id: uploadedAgain.fileId }, changed: true };
+  },
+  prepareAttachmentsForTarget: async function (body, targetUrl, metadata) {
+    metadata = metadata || {};
+    var official = this._isOfficialTargetUrl(targetUrl);
+    var multimodal = !!DCP.config.get('demoMultimodal');
+    var self = this;
+    var waitIds = [];
+    (body.messages || []).forEach(function (m) {
+      if (!m || !Array.isArray(m.content)) return;
+      m.content.forEach(function (block) {
+        if (!block || (block.type !== 'image' && block.type !== 'document' && block.type !== 'file')) return;
+        var norm = self.normalizeImageSource(block.source, block);
+        var id = norm && norm.file_id;
+        if (id && !official && (block.type !== 'image' || multimodal)) waitIds.push(id);
+      });
+    });
+    if (waitIds.length) await this.waitForFiles(waitIds, this.FILE_WAIT_TIMEOUT_MS);
+    var changed = false;
+    var messages = (body.messages || []).map(function (m) {
+      if (!m || !Array.isArray(m.content)) return m;
+      var content = m.content.map(function (block) {
+        if (!block || (block.type !== 'image' && block.type !== 'document' && block.type !== 'file')) return block;
+        var norm = self.normalizeImageSource(block.source, block);
+        if (!norm) return block;
+        var meta = metadata[norm.file_id] || {};
+        if (block.type === 'image' || (block.type === 'file' && /^image\//i.test(meta.mimeType || ''))) {
+          if (!official && !multimodal) {
+            changed = true;
+            return { type: 'text', text: '【图片：' + ((meta && meta.name) || block.name || block.title || norm.file_id || 'image') + '，当前模型不支持图片输入，已忽略】' };
+          }
+          var ensured = official ? self._ensureOfficialImage(block, meta) : self._ensureThirdPartyImage(block, meta);
+          // 下面的异步映射在 Promise.all 中处理，这里先占位。
+          return ensured.then(function (result) {
+            if (JSON.stringify(block.source || {}) !== JSON.stringify(result.source)) changed = true;
+            return Object.assign({}, block, { source: result.source });
+          });
+        }
+        if (norm.type === 'file') {
+          if (official) {
+            if (JSON.stringify(block.source || {}) !== JSON.stringify({ type: 'file', file_id: norm.file_id })) changed = true;
+            return Object.assign({}, block, { source: { type: 'file', file_id: norm.file_id } });
+          }
+          return self.loadFileRecord(norm.file_id).then(function (rec) {
+            if (!rec) throw self._attachmentError(meta.name || norm.file_id);
+            if (typeof rec.text === 'string') {
+              changed = true;
+              return { type: 'text', text: '【附件：' + (rec.name || meta.name || norm.file_id) + '】\n' + rec.text + (rec.truncated ? '\n（正文过长，已截断）' : '') };
+            }
+            changed = true;
+            return { type: 'text', text: '【附件：' + (rec.name || meta.name || norm.file_id) + '，当前模型无法读取该类型文件的内容，已忽略】' };
+          });
+        }
+        return block;
+      });
+      return Promise.all(content).then(function (blocks) {
+        return Object.assign({}, m, { content: blocks });
+      });
+    });
+    var nextMessages = await Promise.all(messages);
+    return { body: Object.assign({}, body, { messages: nextMessages }), changed: changed };
+  },
+  _prepareOfficialRequestBody: async function (body, originalText) {
+    var target = this.fullUrl() || (this.DEFAULT_BASE.replace(/\/+$/, '') + '/messages');
+    var reconstructed = await this._reconstructBodyAttachments(body);
+    var prepared = await this.prepareAttachmentsForTarget(reconstructed.body, target, reconstructed.metadata);
+    var changed = reconstructed.changed || prepared.changed;
+    return {
+      body: prepared.body,
+      text: changed ? JSON.stringify(prepared.body) : originalText,
+      changed: changed
+    };
   },
 
   // 注意：配置值不一定是字符串（如 demoCtxLimit 默认是数字 128000），
@@ -387,12 +999,19 @@ var DemoApi = {
   patchFetch: function () {
     var self = this;
     var win = (typeof pageWindow === 'function') ? pageWindow() : window;
-    if (!win.fetch || typeof Request === 'undefined' || typeof Headers === 'undefined') return;
-    if (win.__dcpFetchPatched) return;
+    if (!win.fetch || typeof Request === 'undefined' || typeof Headers === 'undefined') return false;
+    // 身份守卫：只认「当前 win.fetch 仍是我们安装的那一份」。页面/其它脚本
+    // 替换 fetch 后，再次调用 patchFetch() 会在新函数外补一层，而不是被旧
+    // __dcpFetchPatched 布尔值永久挡住。每层 wrapper 闭包保留自己的 original。
+    if (win.__dcpFetchWrapper === win.fetch) return false;
     var orig = win.fetch;
-    DemoApi._origFetch = orig;
-    win.__dcpFetchPatched = true;
-    win.fetch = function (input, init) {
+    if (orig && orig.__dcpFetchWrapper) {
+      win.__dcpFetchWrapper = orig;
+      win.__dcpFetchPatched = true;
+      this._origFetch = orig.__dcpOriginalFetch || orig;
+      return false;
+    }
+    var wrapper = function (input, init) {
       var fetchSelf = this;
       var req;
       try { req = new Request(input, init); }
@@ -409,11 +1028,21 @@ var DemoApi = {
         try { body = JSON.parse(text); }
         catch (e) { return self._nativeFetch(orig, fetchSelf, req, true, false); }
         if (!self._isOfficialMessageBody(body)) return self._nativeFetch(orig, fetchSelf, req, true, false);
-        return self._rewriteAndFetch(orig, fetchSelf, req, text, body);
+        return self._prepareOfficialRequestBody(body, text).then(function (prepared) {
+          return self._rewriteAndFetch(orig, fetchSelf, req, prepared.text, prepared.body, prepared.changed);
+        });
       }, function () {
         return self._nativeFetch(orig, fetchSelf, req, true, false);
       });
     };
+    wrapper.__dcpFetchWrapper = true;
+    wrapper.__dcpOriginalFetch = orig;
+    wrapper._dcpOriginalFetch = orig;
+    win.fetch = wrapper;
+    win.__dcpFetchWrapper = wrapper;
+    win.__dcpFetchPatched = true;
+    this._origFetch = orig;
+    return true;
   },
 
   _isOfficialRequest: function (req, path) {
@@ -449,7 +1078,7 @@ var DemoApi = {
       throw e;
     }
   },
-  _rewriteAndFetch: function (orig, selfArg, req, text, body) {
+  _rewriteAndFetch: function (orig, selfArg, req, text, body, bodyChanged) {
     var base = this.base() || this.DEFAULT_BASE;
     var officialEndpoint = this.isOfficialEndpoint(base);
     var key = this.cfg('key');
@@ -462,7 +1091,7 @@ var DemoApi = {
     catch (e) { return Promise.reject(new Error('Invalid API endpoint URL')); }
 
     var model = this.cfg('model');
-    if (!key && !model && full === req.url) return this._nativeFetch(orig, selfArg, req, true, false);
+    if (!key && !model && full === req.url && !bodyChanged) return this._nativeFetch(orig, selfArg, req, true, false);
 
     var headers = new Headers(req.headers);
     var origDsKey = headers.get('x-api-key') || '';
@@ -1157,7 +1786,9 @@ var DemoApi = {
     el.appendChild(host);
   },
 
-  init: function () {
+  initEarly: function () {
+    if (this._earlyInited) return true;
+    this._earlyInited = true;
     var self = this;
     // 共存保护：若同页还装着 deepseek-enhance 且它开着自定义模型（demoCustom），
     // 那份补丁已经在管 fetch 了——两个脚本各打一层会互相绕开，表现为请求发两遍
@@ -1168,14 +1799,16 @@ var DemoApi = {
     // 注意：这里查的是对方脚本的全局 window.DSE（deepseek-enhance），不是本项目的 DCP
     if (window.DSE && window.DSE.modules && window.DSE.modules.antiRecall &&
         window.DSE.config && window.DSE.config.get('demoCustom')) {
+      this._standby = true;
       console.log('[DCP] 检测到 deepseek-enhance 已接管自定义模型，本脚本待机（在它里面关掉 demoCustom 即可由本脚本接管）');
-      return;
+      return true;
     }
     if (!this._fileConfigBound) {
       this._fileConfigBound = true;
       DCP.on('cfg:change', function (event) {
         if (!event) return;
-        if (event.path === '*' || (event.path === 'demoCustom' && !event.value)) self.clearFileCache();
+        // 关掉自定义模式只清热缓存；冷存储保留，重新开启后历史图片仍可重发。
+        if (event.path === '*' || (event.path === 'demoCustom' && !event.value)) self.clearFileCache(false);
       });
     }
     if (!this._keyWarningBound) {
@@ -1186,6 +1819,17 @@ var DemoApi = {
         Utils.toast(DCP.t('当前环境未检测到隔离存储，API Key 不会保存到页面存储，仅在当前页面会话内有效；刷新后需重新输入。'), 5000);
       });
     }
+    // document-start 唯一必须做的事：立刻接管页面 fetch，避免官网首轮上传/
+    // 消息请求发生在 DOMContentLoaded 之后、脚本 UI 尚未初始化时漏拦。
+    this.patchFetch();
+    return true;
+  },
+
+  initDOM: function () {
+    if (this._standby || this._domInited) return true;
+    this._domInited = true;
+    var self = this;
+    // 页面其它脚本可能在 DOM 就绪前后替换 fetch；这里按身份再补一次。
     this.patchFetch();
     this.fixFavicon();
     Utils.onReady(function () {
@@ -1198,10 +1842,19 @@ var DemoApi = {
       // ~310ms，反复开尤其明显）；节流前缘让弹窗 DOM 一就绪就注入，尾部再补
       // 一次兜底。已注入时 injectUI 是几个 querySelector 的早退，代价可忽略
       new MutationObserver(Utils.throttle(function () {
+        self.patchFetch();
         if (document.querySelector('[class*="dialogMain-"]')) self.injectUI();
         self.fixLogo();
       }, 100)).observe(document.body, { childList: true, subtree: true });
     });
+    return true;
+  },
+
+  // 兼容旧调用方；新的 document-start 入口应直接调用 initEarly()，DOM 就绪后
+  // 再调用 initDOM()。保留 init() 让尚未拆分的调用方继续工作。
+  init: function () {
+    this.initEarly();
+    this.initDOM();
   },
 
   // demo 页（cdn.deepseek.com/chat-demo）的 head 里没有任何 favicon 声明，

@@ -92,7 +92,8 @@ var CtxRing = {
     this._last = used;
     this._data = isObj ? data : { used: used, input: used, cacheRead: 0, cacheCreate: 0, estSys: 0, estTool: 0, estMsg: used };
     if (this._data.sessionId) {
-      this._sessionId = this._data.sessionId;
+      // ctx:api 只携带请求发起时的会话信息，可用来保存占用快照；当前会话
+      // 身份仍由 SessionRuntime 的官方确认事件维护，绝不能在这里静默改写。
       var all = DCP.config.sessions();
       all[this._data.sessionId] = Object.assign({}, all[this._data.sessionId], this._data, { savedAt: Date.now() });
       // 只保留最近 100 个会话，避免 localStorage 无限增长。
@@ -208,90 +209,20 @@ var CtxRing = {
     return { used: 0, input: 0, cacheRead: 0, cacheCreate: 0, estSys: 0, estTool: 0, estMsg: 0, model: '', estimated: false };
   },
 
-  /* ---------- 会话切换感知：按官方 session ID 恢复本地占用 ----------
-   * demo 的会话 ID 只存在于 IndexedDB，URL/请求体都不带；DemoSearch.currentSession
-   * 会用 active 侧边栏项（收起时用标题 + 可见 user 文本）解析出稳定 ID。
-   * ctx:api 到来时按该 ID 写入 dcp_sessions_v1，切回时直接恢复。 */
-  hasSessionDom: function () {
-    var SEL = DCP.SEL || {};
-    if (SEL.chatTitle && document.querySelector(SEL.chatTitle)) return true;
-    if (SEL.sidebarItemActive && document.querySelector(SEL.sidebarItemActive)) return true;
-    return false;
-  },
-
-  resetForNewChat: function () {
-    // pointerdown 与 click 都会走到这里；已经清空时不要再次把 baseSid 覆盖。
-    if (this._newChatPending && this._sessionId === null) return;
-    // 新会话在 IndexedDB 落盘前没有稳定 ID。点击按钮后必须同步清空旧读数，
-    // 否则工具条重建时 MutationObserver 会先用 _data 重绘，短暂或持续显示
-    // 上一会话 token；随后异步 currentSession 也可能先读到尚未清除的旧 DOM。
-    this._syncToken = (this._syncToken || 0) + 1;
-    this._newChatPending = true;
-    this._newChatBaseSid = this._sessionId || null;
-    this._newChatDeadline = Date.now() + 5000;
-    this._sessionId = null;
-    this._last = 0;
-    this._data = this.emptyData();
-    var tracker = DCP.modules && DCP.modules.demoSearch;
-    if (tracker && typeof tracker.invalidateRequests === 'function') tracker.invalidateRequests();
-    DCP.emit('session:change', { sessionId: null });
-    this.update(this._data);
-    this.hidePanel();
-  },
-
-  syncSession: async function (force) {
-    var SEL = DCP.SEL || {};
-    var n = SEL.msg ? document.querySelectorAll(SEL.msg).length : 0;
-    if (n === this._msgCount && !force) return;
-    var prev = this._msgCount;
-    this._msgCount = n;
-    // 流式生成只会让消息数增加，此时不能拿旧快照覆盖刚收到的 usage。
-    if (prev != null && n > prev && !force) return;
-    var token = (this._syncToken || 0) + 1;
-    this._syncToken = token;
-    var search = DCP.modules && DCP.modules.demoSearch;
-    var session = search && typeof search.currentSession === 'function' ? await search.currentSession() : null;
-    if (token !== this._syncToken) return;
-    var sid = session && session.id;
-
-    // 新建会话后的前几次解析可能仍看到旧聊天 DOM/IndexedDB。只要结果还是
-    // 点击前的会话就保持空态，直到真正的新会话落盘；用户主动点其它会话时
-    // 监听器会清除该保护。
-    if (this._newChatPending && sid && sid === this._newChatBaseSid) {
-      if (Date.now() > this._newChatDeadline) this._newChatPending = false;
-      return;
-    }
-    if (this._newChatPending && !sid && this._sessionId === null) {
-      if (Date.now() > this._newChatDeadline) this._newChatPending = false;
-      return;
-    }
-    if (this._newChatPending && sid && sid !== this._newChatBaseSid) this._newChatPending = false;
-
-    if (sid && sid === this._sessionId) return;
-    if (sid !== this._sessionId) {
-      var tracker = DCP.modules && DCP.modules.demoSearch;
-      // 新会话首个请求发起时 IndexedDB 往往还没落盘，request 的 sessionId
-      // 可能暂时为 null，也可能已经解析出来但 ctxRing 自己还是 null。随后
-      // syncSession 识别出同一个会话属于身份补全，不是用户切会话，不能递增
-      // 纪元把该请求自己的 TPS/ctx 事件全部丢掉。
-      var completingRequest = !this._sessionId && !!sid && tracker && (
-        (typeof tracker.hasPendingRequestForSession === 'function' && tracker.hasPendingRequestForSession(sid)) ||
-        (typeof tracker.hasPendingAnonymousRequest === 'function' && tracker.hasPendingAnonymousRequest())
-      );
-      if (!completingRequest && tracker && typeof tracker.invalidateRequests === 'function') {
-        tracker.invalidateRequests();
-      }
-    }
-    this._sessionId = sid || null;
-    DCP.emit('session:change', { sessionId: this._sessionId });
-    var saved = sid && DCP.config.sessions()[sid];
+  /* ---------- 官方会话事件：只恢复快照，不拥有会话生命周期 ---------- */
+  restoreSession: function (sid) {
+    var next = sid ? String(sid) : null;
+    if (next === this._sessionId && this._sessionRestored) return;
+    this._sessionId = next;
+    this._sessionRestored = true;
+    var saved = next && DCP.config.sessions()[next];
     this.update(saved || this.emptyData());
     if (!saved) this.hidePanel();
   },
 
+
   init: function () {
     var self = this;
-    var SEL = DCP.SEL || {};
     // 精确触发：换会话时从工具条到 view 的整条输入子树都会被换掉（实测 5 层
     // 全灭、只剩聊天内容根节点存活）——所以把 childList 观察器绑在圆圈的**整条
     // 祖先链**上（最多 8 层）：任一层的子级变动都立刻检查，活着的那个层就会
@@ -346,11 +277,18 @@ var CtxRing = {
       // 首帧即显示（开着自定义模型时）
       self.update(self._data || self.emptyData());
       bindPrecise();
+      DCP.on('session:change', function (e) { self.restoreSession(e && e.sessionId); });
+      DCP.on('session:leave', function (e) { self.restoreSession(e && e.sessionId); });
+      var runtime = DCP.modules && DCP.modules.sessionRuntime;
+      if (runtime && typeof runtime.currentSessionId === 'function') self.restoreSession(runtime.currentSessionId());
       DCP.on('ctx:api', function (p) {
         if (!p || !(p.used > 0)) return;
         var tracker = DCP.modules && DCP.modules.demoSearch;
         if (p.requestId && tracker && typeof tracker.isRequestCurrent === 'function' &&
             !tracker.isRequestCurrent(p)) return;
+        var runtime = DCP.modules && DCP.modules.sessionRuntime;
+        var activeSid = runtime && typeof runtime.currentSessionId === 'function' ? runtime.currentSessionId() : null;
+        if (p.sessionId && activeSid && p.sessionId !== activeSid) return;
         self.update(p);
       });
       // 常驻显隐由「总开关 + 桥接是否活动」共同决定：关→隐藏；开且桥接在跑
@@ -375,47 +313,13 @@ var CtxRing = {
       // 防抖会被 DOM 变动不断重置，重建后圆圈迟迟不出现
       new MutationObserver(Utils.throttle(function () {
         if (!document.getElementById('dcp-ctx-ring')) {
-          // 官方切到新会话时会先拆掉旧工具条；此时若聊天标题/active 项也已
-          // 消失，就不能再拿旧 _data 补画，否则用户会看到上一会话 token。
-          if (!self.hasSessionDom() && self._sessionId) self.resetForNewChat();
-          else self.update(!self.hasSessionDom() ? self.emptyData() : (self._data || self.emptyData()));
+          // 当前数据已经由 SessionRuntime 的官方事件按会话恢复；工具条
+          // 重建时只补画，不再根据瞬时 DOM 缺失清空或猜测会话。
+          self.update(self._data || self.emptyData());
           bindPrecise();
           DCP.emit('toolbar:rebuild');
         }
-        // 消息数下降通常是切会话；点击监听覆盖“两条会话消息数相同”的情况。
-        self.syncSession(!self._sessionId && !!(SEL.msg && document.querySelector(SEL.msg)));
       }, 100)).observe(document.body, { childList: true, subtree: true });
-      // pointerdown 先于官方 click 处理：新建会话时在这一刻就清空，避免旧
-      // token 在 React 切换工具条的几十毫秒窗口里继续可见。
-      document.addEventListener('pointerdown', function (e) {
-        var t = e.target && e.target.closest ? e.target.closest('button[aria-label="开启新对话"]') : null;
-        if (t) self.resetForNewChat();
-      }, true);
-      document.addEventListener('click', function (e) {
-        var t = e.target && e.target.closest ? e.target.closest((DCP.SEL || {}).sidebarItem + ', button[aria-label="开启新对话"]') : null;
-        if (t) {
-          var isNewChat = !!(t.matches && t.matches('button[aria-label="开启新对话"]'));
-          if (isNewChat) {
-            // 先同步清空，再让异步解析去辨认真正的新会话；不能等 IndexedDB。
-            self.resetForNewChat();
-          } else {
-            self._newChatPending = false;
-          }
-          // 点击当前会话不应打断正在生成的数据；切到别的会话/新建会话必须在
-          // 异步 currentSession 解析前立刻递增纪元，拒绝上一请求的迟到事件。
-          var activeSel = (DCP.SEL || {}).sidebarItemActive;
-          var sameActive = !!(activeSel && t.matches && t.matches(activeSel));
-          if (!sameActive && !isNewChat) {
-            var tracker = DCP.modules && DCP.modules.demoSearch;
-            if (tracker && typeof tracker.invalidateRequests === 'function') tracker.invalidateRequests();
-            // 新会话 id 要等异步解析才有，这期间屏上已经是别的会话了——先通知
-            // 速率读数清空，别继续顶着旧会话的数字
-            DCP.emit('session:leave');
-          }
-          setTimeout(function () { self.syncSession(true); }, 0);
-        }
-      }, true);
-      self.syncSession(true);
     });
   }
 };

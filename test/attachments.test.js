@@ -61,10 +61,81 @@ function makeEnv(configOverrides, options = {}) {
     clearTimeout,
     Promise,
     isFinite,
+    Blob,
+    File,
+    Uint8Array,
+    ArrayBuffer,
+    indexedDB: options.indexedDB,
     FileReader: options.FileReader
   });
   vm.runInContext(source, context, { filename: 'src/modules/demoapi.js' });
   return { api: DCP.modules.demoApi, DCP, config, listeners };
+}
+
+function makeFakeIndexedDB() {
+  const stores = new Map();
+  function request(fn) {
+    const req = {};
+    queueMicrotask(() => {
+      try {
+        req.result = fn();
+        if (req.onsuccess) req.onsuccess();
+      } catch (error) {
+        req.error = error;
+        if (req.onerror) req.onerror();
+      }
+    });
+    return req;
+  }
+  const db = {
+    objectStoreNames: { contains(name) { return stores.has(name); } },
+    createObjectStore(name) {
+      const data = new Map();
+      stores.set(name, data);
+      return { delete(id) { data.delete(id); } };
+    },
+    transaction(name) {
+      const data = stores.get(name);
+      if (!data) throw new Error('missing store ' + name);
+      const tx = {
+        objectStore() {
+          return {
+            put(value) { data.set(value.id, value); },
+            get(id) { return request(() => data.get(id)); },
+            getAll() { return request(() => Array.from(data.values())); },
+            delete(id) { data.delete(id); },
+            clear() { data.clear(); }
+          };
+        },
+        abort() {}
+      };
+      let completeQueued = false;
+      Object.defineProperty(tx, 'oncomplete', {
+        configurable: true,
+        set(fn) {
+          if (completeQueued) return;
+          completeQueued = true;
+          queueMicrotask(() => { if (fn) fn(); });
+        }
+      });
+      Object.defineProperty(tx, 'onerror', { configurable: true, set() {} });
+      Object.defineProperty(tx, 'onabort', { configurable: true, set() {} });
+      return tx;
+    },
+    close() {}
+  };
+  const indexedDB = {
+    open() {
+      const req = {};
+      queueMicrotask(() => {
+        req.result = db;
+        if (req.onupgradeneeded) req.onupgradeneeded();
+        if (req.onsuccess) req.onsuccess();
+      });
+      return req;
+    }
+  };
+  return { indexedDB, stores };
 }
 
 function textFile(name, size, text, slicedText) {
@@ -165,6 +236,15 @@ test('image data URLs are cached only when multimodal mode needs them', async ()
   assert.equal(skipped.dataUrl, undefined);
 });
 
+test('image reads fall back to Blob.arrayBuffer when FileReader is unavailable', async () => {
+  const env = makeEnv();
+  const file = new File(['png-bytes'], 'fallback.png', { type: 'image/png' });
+  const rec = await capture(env.api, file, { id: 'img-fallback', filename: 'fallback.png', mime_type: 'image/png', size_bytes: file.size });
+  assert.equal(await rec.ready, rec);
+  assert.equal(rec.error, null);
+  assert.match(rec.dataUrl, /^data:image\/png;base64,/);
+});
+
 test('official mode does not parse FormData or populate the attachment cache', async () => {
   const env = makeEnv({ demoCustom: false });
   let origCalls = 0;
@@ -244,4 +324,91 @@ test('waitForFiles deduplicates IDs, reports missing files, and times out pendin
   await rec.ready;
   assert.equal(rec.text, 'late-text');
   assert.equal(rec.error, null);
+});
+
+test('initial upload retains the original File and persists it keyed by official file_id', async () => {
+  const fake = makeFakeIndexedDB();
+  const env = makeEnv({}, { indexedDB: fake.indexedDB });
+  const file = new File(['hello durable'], 'durable.txt', { type: 'text/plain' });
+  const rec = await capture(env.api, file, { id: 'file-durable', filename: 'durable.txt', mime_type: 'text/plain', size_bytes: file.size });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(rec.file, file);
+  assert.equal(rec.blob, file);
+  assert.equal(rec.text, 'hello durable');
+  const rows = fake.stores.get(env.api.FILE_DB_STORE);
+  assert.ok(rows && rows.has('file-durable'));
+  assert.equal(rows.get('file-durable').blob, file);
+});
+
+test('post-reload resend rehydrates attachment bytes from IndexedDB', async () => {
+  const fake = makeFakeIndexedDB();
+  const first = makeEnv({}, { indexedDB: fake.indexedDB });
+  const file = new File(['after reload'], 'reload.txt', { type: 'text/plain' });
+  const created = first.api._createFileRecord('file-reload', file, {});
+  await created.ready;
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const reloaded = makeEnv({}, { indexedDB: fake.indexedDB });
+  const records = await reloaded.api.waitForFiles(['file-reload'], 200);
+  assert.equal(records['file-reload'].text, 'after reload');
+  assert.equal(records['file-reload'].blob.size, file.size);
+});
+
+test('cross-tab wait observes an attachment persisted by another tab', async () => {
+  const fake = makeFakeIndexedDB();
+  const writer = makeEnv({}, { indexedDB: fake.indexedDB });
+  const reader = makeEnv({}, { indexedDB: fake.indexedDB });
+  const waiting = reader.api.waitForFiles(['file-cross-tab'], 500);
+  setTimeout(() => {
+    const file = new File(['cross tab'], 'cross.txt', { type: 'text/plain' });
+    writer.api._createFileRecord('file-cross-tab', file, {});
+  }, 10);
+  const records = await waiting;
+  assert.equal(records['file-cross-tab'].text, 'cross tab');
+});
+
+test('memory LRU eviction keeps the durable copy recoverable', async () => {
+  const fake = makeFakeIndexedDB();
+  const env = makeEnv({}, { indexedDB: fake.indexedDB });
+  env.api.FILE_CACHE_MAX_ENTRIES = 1;
+  env.api.FILE_CACHE_MAX_BYTES = 1024;
+  const first = env.api._createFileRecord('lru-1', new File(['one'], '1.txt', { type: 'text/plain' }), {});
+  await first.ready;
+  await new Promise((resolve) => setImmediate(resolve));
+  const second = env.api._createFileRecord('lru-2', new File(['two'], '2.txt', { type: 'text/plain' }), {});
+  await second.ready;
+
+  assert.equal(first.evicted, true);
+  assert.equal(env.api._fileTexts['lru-1'], undefined);
+  const recovered = await env.api.loadFileRecord('lru-1');
+  await recovered.ready;
+  assert.equal(recovered.text, 'one');
+});
+
+test('clearFileCache clears memory and durable records without leaving pending reads hanging', async () => {
+  const fake = makeFakeIndexedDB();
+  const env = makeEnv({}, { indexedDB: fake.indexedDB });
+  const rec = env.api._createFileRecord('clear-me', new File(['x'], 'x.txt', { type: 'text/plain' }), {});
+  await rec.ready;
+  await new Promise((resolve) => setImmediate(resolve));
+  await env.api.clearFileCache();
+  assert.equal(env.api._fileTexts['clear-me'], undefined);
+  assert.equal(await env.api.loadFileRecord('clear-me'), null);
+});
+
+test('IndexedDB persistence enforces its entry bound', async () => {
+  const fake = makeFakeIndexedDB();
+  const env = makeEnv({}, { indexedDB: fake.indexedDB });
+  env.api.FILE_DB_MAX_ENTRIES = 2;
+  for (let i = 0; i < 3; i++) {
+    const rec = env.api._createFileRecord('bounded-' + i, new File(['x'], i + '.txt', { type: 'text/plain' }), {});
+    await rec.ready;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  const rows = fake.stores.get(env.api.FILE_DB_STORE);
+  assert.equal(rows.size, 2);
+  assert.equal(rows.has('bounded-0'), false);
+  assert.equal(rows.has('bounded-1'), true);
+  assert.equal(rows.has('bounded-2'), true);
 });

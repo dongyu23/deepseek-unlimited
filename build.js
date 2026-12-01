@@ -17,6 +17,7 @@ const ORDER = [
   'modules/ctxring.js',
   'modules/tpsmeter.js',
   'modules/demosearch.js',
+  'modules/sessionruntime.js',
   'modules/sessionsync.js',
   'modules/thinktimer.js',
   'modules/codedownload.js',

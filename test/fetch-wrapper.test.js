@@ -62,6 +62,7 @@ function makeEnv(configOverrides, options = {}) {
       return Promise.resolve(jsonResponse({ content: [{ type: 'text', text: 'ok' }], model: 'native-model' }));
     }
   };
+  const nativeFetch = window.fetch;
   const Utils = {
     timeoutError(message) {
       const error = new Error(message || 'operation timed out');
@@ -109,8 +110,8 @@ function makeEnv(configOverrides, options = {}) {
   });
   vm.runInContext(demoApiSource, context, { filename: 'src/modules/demoapi.js' });
   const api = DCP.modules.demoApi;
-  api.patchFetch();
-  return { api, DCP, config, calls, sync, window };
+  if (options.autoPatch !== false) api.patchFetch();
+  return { api, DCP, config, calls, sync, window, nativeFetch };
 }
 
 function fakeInput() {
@@ -317,4 +318,74 @@ test('connection test timeout covers body parsing and clears the in-flight lock'
   );
   assert.equal(calls, 1);
   assert.equal(env.api._testInFlight, null);
+});
+
+test('initEarly installs the fetch wrapper immediately and the identity guard is idempotent', () => {
+  const env = makeEnv({}, { autoPatch: false });
+  assert.equal(env.api.initEarly(), true);
+  const wrapper = env.window.fetch;
+  assert.equal(env.window.__dcpFetchWrapper, wrapper);
+  assert.equal(wrapper.__dcpOriginalFetch, env.nativeFetch);
+  assert.equal(env.api.initEarly(), true);
+  assert.equal(env.window.fetch, wrapper);
+});
+
+test('patchFetch repairs after another script replaces fetch and keeps the per-wrapper original', async () => {
+  const env = makeEnv({}, { autoPatch: false });
+  env.api.patchFetch();
+  const firstWrapper = env.window.fetch;
+  let replacementCalls = 0;
+  const replacement = function () {
+    replacementCalls++;
+    return Promise.resolve(jsonResponse({ content: [], model: 'replacement' }));
+  };
+  env.window.fetch = replacement;
+  assert.notEqual(env.window.fetch, firstWrapper);
+  assert.equal(env.api.patchFetch(), true);
+  assert.notEqual(env.window.fetch, replacement);
+  assert.equal(env.window.fetch.__dcpOriginalFetch, replacement);
+  assert.equal(env.api._origFetch, replacement);
+  await env.window.fetch('https://example.invalid/not-official');
+  assert.equal(replacementCalls, 1);
+});
+
+test('official targets preserve source.type=file during custom-mode pass-through', async () => {
+  const env = makeEnv({ demoEndpoint: '', demoKey: '', demoModel: '' });
+  const body = {
+    model: 'deepseek-flash',
+    max_tokens: 128,
+    stream: true,
+    messages: [{
+      role: 'user',
+      content: [{ type: 'image', source: { type: 'file', file_id: 'img-official' } }]
+    }]
+  };
+  await env.window.fetch('https://api.deepseek.com/anthropic/v1/messages', {
+    method: 'POST',
+    headers: new Headers({ 'content-type': 'application/json' }),
+    body: JSON.stringify(body)
+  });
+  assert.equal(env.calls.length, 1);
+  const outbound = JSON.parse(await env.calls[0].input.clone().text());
+  assert.deepEqual(outbound.messages[0].content[0].source, { type: 'file', file_id: 'img-official' });
+});
+
+test('official targets normalize the fileId alias without converting the image to base64', async () => {
+  const env = makeEnv({ demoEndpoint: '', demoKey: '', demoModel: '' });
+  const body = {
+    model: 'deepseek-flash',
+    max_tokens: 128,
+    stream: true,
+    messages: [{
+      role: 'user',
+      content: [{ type: 'image', source: { type: 'file', fileId: 'img-alias' } }]
+    }]
+  };
+  await env.window.fetch('https://api.deepseek.com/anthropic/v1/messages', {
+    method: 'POST',
+    headers: new Headers({ 'content-type': 'application/json' }),
+    body: JSON.stringify(body)
+  });
+  const outbound = JSON.parse(await env.calls[0].input.clone().text());
+  assert.deepEqual(outbound.messages[0].content[0].source, { type: 'file', file_id: 'img-alias' });
 });

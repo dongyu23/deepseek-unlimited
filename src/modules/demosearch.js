@@ -739,7 +739,7 @@ var DemoSearch = {
         if (!f) return;
         var mime = f.mimeType || f.type || '';
         add(f.isImage || /^image\//i.test(mime) ? 'image' : 'document',
-          f.name || f.filename || f.title, f.serverId || f.file_id || f.id, mime);
+          f.name || f.filename || f.title, f.serverId || f.file_id || f.fileId || f.id, mime);
       });
       // message.files 是官方会话对附件的权威清单；少数记录还会在 content
       // 里重复放 document/image block，再把两边叠加会虚增附件数量。
@@ -1130,7 +1130,7 @@ var DemoSearch = {
   // 请求前缀（所有 user/assistant 文本 + 附件特征）在 IndexedDB 中反查。
   // 必须全库唯一：重复提示词、同附件多会话或只能匹配后缀时一律返回 null，
   // 宁可放弃后台持久化，也不能把内容写进另一条会话。
-  findSessionByRequestMessages: async function (messages, startedAt) {
+  findSessionByRequestMessages: async function (messages, startedAt, allowMissingAttachments) {
     if (!Array.isArray(messages)) return null;
     var body = messages.filter(function (m) { return m && (m.role === 'user' || m.role === 'assistant'); });
     if (!body.length) return null;
@@ -1138,7 +1138,7 @@ var DemoSearch = {
     var matches = sessions.filter(function (s) {
       var chain = this.chain(s);
       if (chain.length < body.length) return false;
-      return this.matchBodyPrefix(chain, body) === body.length;
+      return this.matchBodyPrefix(chain, body, allowMissingAttachments) === body.length;
     }, this);
     return matches.length === 1 ? matches[0] : null;
   },
@@ -1147,22 +1147,87 @@ var DemoSearch = {
     return this.msgText(m);
   },
 
-  shapeCompatible: function (a, b, allowEmptyAssistant) {
+  shapeCompatible: function (a, b, allowEmptyAssistant, allowMissingAttachments) {
     if (!a || !b || a.role !== b.role) return false;
     var x = this.normalizeText(this.sessionRequestText(a));
     var y = this.normalizeText(this.requestText(b));
-    if (!this.attachmentsEqual(this.messageAttachments(a), this.messageAttachments(b), true)) return false;
+    var sessionAttachments = this.messageAttachments(a);
+    var requestAttachments = this.messageAttachments(b);
+    if (!this.attachmentsEqual(sessionAttachments, requestAttachments, true)) {
+      if (!allowMissingAttachments || requestAttachments.length) return false;
+    }
     if (x || y) return x === y;
     // 空 user 不能作为身份依据；空 assistant 只允许出现在已经匹配过的前缀之后，
     // 用于覆盖“继续生成”时请求体只带 assistant 前缀的形态。
     return !!(allowEmptyAssistant && a.role === 'assistant' && b.role === 'assistant');
   },
 
-  matchBodyPrefix: function (chain, bodyMessages) {
+  matchBodyPrefix: function (chain, bodyMessages, allowMissingAttachments) {
     var n = 0;
     while (n < chain.length && n < bodyMessages.length &&
-        this.shapeCompatible(chain[n], bodyMessages[n], n > 0)) n++;
+        this.shapeCompatible(chain[n], bodyMessages[n], n > 0, allowMissingAttachments)) n++;
     return n;
+  },
+
+  hasAttachmentBlocks: function (m) {
+    return !!(m && Array.isArray(m.content) && m.content.some(function (b) {
+      return b && (b.type === 'image' || b.type === 'document' || b.type === 'file');
+    }));
+  },
+
+  attachmentBlocksForMessage: function (m) {
+    var request = this.sessionToRequest(m);
+    if (!request || !Array.isArray(request.content)) return [];
+    return request.content.filter(function (b) {
+      return b && (b.type === 'image' || b.type === 'document') && b.source && b.source.file_id;
+    });
+  },
+
+  // 官方在编辑/重发时偶尔只发文本、把 message.files 里的附件块漏掉。这里用
+  // 同一会话的权威 files 索引补回 image/document block；正文仍以请求体为准，
+  // 因此用户编辑过文字也不会把旧正文覆盖回来。
+  reconstructRequestAttachments: function (bodyMessages, session) {
+    if (!Array.isArray(bodyMessages) || !session) {
+      return { messages: bodyMessages, changed: false, count: 0, metadata: this.dict() };
+    }
+    var chain = this.chain(session);
+    var conversationLength = bodyMessages.filter(function (m) {
+      return m && (m.role === 'user' || m.role === 'assistant');
+    }).length;
+    var out = bodyMessages.slice();
+    var metadata = this.dict();
+    var chainIndex = 0, conversationIndex = 0, count = 0;
+    for (var bi = 0; bi < bodyMessages.length; bi++) {
+      var bodyMessage = bodyMessages[bi];
+      if (!bodyMessage || (bodyMessage.role !== 'user' && bodyMessage.role !== 'assistant')) continue;
+      var isLast = conversationIndex === conversationLength - 1;
+      while (chainIndex < chain.length && chain[chainIndex].role !== bodyMessage.role) chainIndex++;
+      if (chainIndex >= chain.length) break;
+      var sessionMessage = chain[chainIndex];
+      if (!isLast) {
+        var sessionText = this.normalizeText(this.sessionRequestText(sessionMessage));
+        var requestText = this.normalizeText(this.requestText(bodyMessage));
+        if (sessionText && requestText && sessionText !== requestText) break;
+      }
+      if (bodyMessage.role === 'user' && !this.hasAttachmentBlocks(bodyMessage)) {
+        var blocks = this.attachmentBlocksForMessage(sessionMessage);
+        if (blocks.length) {
+          var content;
+          if (typeof bodyMessage.content === 'string') {
+            content = bodyMessage.content ? [{ type: 'text', text: bodyMessage.content }] : [];
+          } else if (Array.isArray(bodyMessage.content)) content = bodyMessage.content.slice();
+          else content = [];
+          out[bi] = { role: 'user', content: blocks.concat(content) };
+          this.messageAttachments(sessionMessage).forEach(function (a) {
+            if (a.id) metadata[a.id] = { name: a.name, mimeType: a.mimeType, type: a.type };
+          });
+          count++;
+        }
+      }
+      chainIndex++;
+      conversationIndex++;
+    }
+    return { messages: out, changed: count > 0, count: count, metadata: metadata };
   },
 
   hasBridgeBlocks: function (m) {
@@ -1197,9 +1262,10 @@ var DemoSearch = {
       if (files.length) {
         var content = files.map(function (f) {
           var image = !!f.isImage || /^image\//i.test(f.mimeType || f.type || '');
+          var fileId = f.serverId || f.file_id || f.fileId || f.id;
           return image
-            ? { type: 'image', source: { type: 'file', file_id: f.serverId || f.file_id || f.id } }
-            : { type: 'document', source: { type: 'file', file_id: f.serverId || f.file_id || f.id } };
+            ? { type: 'image', source: { type: 'file', file_id: fileId } }
+            : { type: 'document', source: { type: 'file', file_id: fileId } };
         });
         if (text) content.push({ type: 'text', text: text });
         return { role: 'user', content: content };

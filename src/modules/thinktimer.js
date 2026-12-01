@@ -16,12 +16,17 @@ var ThinkTimer = {
   _blockStart: 0,
   _sawStop: false,
   _requestId: null,
+  _finishedRequestId: null,
   _sessionId: null,
   _epoch: null,
   _minEpoch: null,
 
   liveText: function (sec) {
     return DCP.t('正在思考（用时 {n} 秒）', { n: sec });
+  },
+
+  stoppedText: function (sec) {
+    return DCP.t('已停止（用时 {n} 秒）', { n: sec });
   },
 
   reset: function () {
@@ -31,10 +36,7 @@ var ThinkTimer = {
     this._blockStart = 0;
     this._sawStop = false;
     this._requestId = null;
-  },
-
-  stop: function () {
-    this.reset();
+    this._finishedRequestId = null;
   },
 
   // epoch 由 DemoSearch 在切会话时递增。session:change 后先记住旧 epoch，
@@ -58,12 +60,17 @@ var ThinkTimer = {
     meta = meta || {};
     if (!this.acceptsEpoch(meta)) return false;
     if (meta.sessionId && this._sessionId && meta.sessionId !== this._sessionId) return false;
-    if (meta.requestId && this._requestId && meta.requestId !== this._requestId) this.reset();
+    if (meta.requestId) {
+      // 同一请求的迟到 start 不能把已冻结的思考时长重新归零。
+      if (meta.requestId === this._requestId && meta.requestId === this._finishedRequestId && !this._active) return false;
+      if (this._requestId && meta.requestId !== this._requestId) this.reset();
+    }
     if (meta.epoch != null) this._epoch = meta.epoch;
     this._minEpoch = null;
     if (meta.requestId) this._requestId = meta.requestId;
     if (meta.sessionId) this._sessionId = meta.sessionId;
     if (this._active) return true;
+    this._finishedRequestId = null;
     this._active = true;
     this._start = Date.now();
     this._block = null;
@@ -84,12 +91,54 @@ var ThinkTimer = {
     return blocks.length ? blocks[blocks.length - 1] : null;
   },
 
+  titleText: function (block) {
+    if (!block) return null;
+    var header = block.querySelector((DCP.SEL || {}).thinkHeader || '.title-_3d93a');
+    return header && header.querySelector('[class*="titleText-"]');
+  },
+
   stopButton: function () {
     var btns = document.querySelectorAll('button');
     for (var i = 0; i < btns.length; i++) {
       if ((btns[i].getAttribute('aria-label') || '').trim() === '停止生成') return btns[i];
     }
     return null;
+  },
+
+  writeStopped: function (block, sec, requestId) {
+    if (!block || (requestId && this._requestId !== requestId)) return;
+    var text = this.titleText(block);
+    if (!text) return;
+    var cur = String(text.textContent || '').trim();
+    // 只接管官方“正在思考 / 已停止”这两种状态；正常完成的“已思考”不碰。
+    if (cur === '正在思考' || cur.indexOf('正在思考（用时') === 0 ||
+        cur === '已停止' || cur.indexOf('已停止（用时') === 0) {
+      if (Utils.setTextIfChanged) Utils.setTextIfChanged(text, this.stoppedText(sec));
+      else text.textContent = this.stoppedText(sec);
+    }
+  },
+
+  // 异常中断和用户停止都只冻结计时，不清掉已累计的时长；只有新请求或
+  // 会话切换才 reset。这样官方随后把标题渲染成“已停止”时，我们还能把
+  // 实际思考秒数补回去，而不是让计时器看起来重置。
+  finish: function (state) {
+    if (!this._active) return;
+    var requestId = this._requestId;
+    var block = this._block || this.latestBlock();
+    var sec = Math.max(0, Math.floor((Date.now() - (this._blockStart || this._start)) / 1000));
+    this._active = false;
+    if (this._timer) { clearInterval(this._timer); this._timer = null; }
+    this._finishedRequestId = requestId;
+    if (state === 'error' || state === 'stopped') {
+      this.writeStopped(block, sec, requestId);
+      // 官方 React 可能在事件结束后才把“正在思考”改成“已停止”，再补一次。
+      var self = this;
+      setTimeout(function () { self.writeStopped(block, sec, requestId); }, 80);
+    }
+  },
+
+  stop: function () {
+    this.finish('stopped');
   },
 
   tick: function () {
@@ -107,8 +156,7 @@ var ThinkTimer = {
         // 工具轮的新思考块从它自己出现时重新计时，与官方每块独立计时一致。
         this._blockStart = (this._blockStart === 0 && Date.now() - this._start < 2000) ? this._start : Date.now();
       }
-      var title = block.querySelector((DCP.SEL || {}).thinkHeader || '.title-_3d93a');
-      var text = title && title.querySelector('[class*="titleText-"]');
+      var text = this.titleText(block);
       if (text) {
         var cur = String(text.textContent || '').trim();
         // 官方最终文案或停止文案出现后不再覆盖，交还给官网。
@@ -120,10 +168,11 @@ var ThinkTimer = {
       }
     }
 
-    // 停止按钮出现过又消失，说明本轮生成结束；网络异常也会走这里。
-    if (this._sawStop && !stop) { this.stop(); return; }
+    // 停止按钮出现过又消失，说明本轮生成结束；错误路径由带 state 的
+    // tps:idle / session:activity 优先收口，这里只兜正常完成。
+    if (this._sawStop && !stop) { this.finish('done'); return; }
     // 空发送/极早失败：5 秒内既没进入生成态也没出现思考块，放弃计时。
-    if (!this._sawStop && !block && Date.now() - this._start > 5000) this.stop();
+    if (!this._sawStop && !block && Date.now() - this._start > 5000) this.finish('done');
   },
 
   onSendKey: function (e) {
@@ -139,7 +188,7 @@ var ThinkTimer = {
     var btn = e.target.closest('button');
     if (!btn) return;
     var aria = btn.getAttribute('aria-label') || '';
-    if (aria === '停止生成') { this.stop(); return; }
+    if (aria === '停止生成') { this.finish('stopped'); return; }
     if (aria === '发送' || /sendButton-/.test(btn.className || '')) this.start();
   },
 
@@ -155,7 +204,7 @@ var ThinkTimer = {
   onActivity: function (p) {
     if (!p) return;
     if (p.state === 'generating') this.start(p);
-    else if (this._active && this.matches(p)) this.stop();
+    else this.finish(p.state);
   },
 
   onTpsStart: function (p) {
@@ -163,7 +212,7 @@ var ThinkTimer = {
   },
 
   onTpsIdle: function (p) {
-    if (this._active && this.matches(p)) this.stop();
+    if (this._active && this.matches(p)) this.finish(p && p.state || 'done');
   },
 
   init: function () {
